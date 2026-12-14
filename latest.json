@@ -1,8 +1,8 @@
 {
-  "version": "0.2.0",
-  "publishedAt": "2026-12-14T09:01:55.504Z",
+  "version": "0.2.1",
+  "publishedAt": "2026-12-14T09:10:19.674Z",
   "notes": [
-    "EchoSoda 0.2.0"
+    "EchoSoda 0.2.1"
   ],
   "files": [
     {
@@ -439,8 +439,8 @@
     },
     {
       "path": "data-service/src/updater.ts",
-      "size": 20554,
-      "sha256": "bb5f1819c5405ce8b30f7311320276a6cf57606572a2795c9c71387ef4451a2d",
+      "size": 20699,
+      "sha256": "ac8f843a239c22bb2d42e9a883dc192337ec210c224aaa9218c1ff05bdbf1de6",
       "url": "files/data-service/src/updater.ts"
     },
     {
@@ -470,7 +470,7 @@
     {
       "path": "package.json",
       "size": 1336,
-      "sha256": "4ca5a6ed8914b4ce0c7697cdce838d6ed484048f9fa1e6738ee5231f6997decf",
+      "sha256": "a311783547b23df64bc70d6155b66566c44e9b8b9aa06bc460d8dbf04c952d6f",
       "url": "files/package.json"
     },
     {
@@ -481,8 +481,8 @@
     },
     {
       "path": "tools/start.mjs",
-      "size": 14856,
-      "sha256": "10d47e5ef09b692959664142d8d49203c95d554090c5c5364cb34b93c95a3b02",
+      "size": 14987,
+      "sha256": "c931409817f77128ab49c19ecb771a375b9d9a7725592e4251b478046570ccf7",
       "url": "files/tools/start.mjs"
     },
     {
