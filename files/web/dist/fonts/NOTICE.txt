@@ -1,0 +1,30 @@
+字体来源与许可
+================
+
+本目录里的字体由 EchoSoda 自托管（构建后复制到 dist/fonts/，由 data-service 静态托管），
+不依赖任何 CDN 或操作系统已安装字体。样式入口只有 web/src/styles/fonts.css。
+
+1) SmileySans-Oblique.woff2 —— 得意黑 Smiley Sans（中文，简体）
+   作者：Atelier Anchor（https://github.com/atelier-anchor/smiley-sans）
+   版本：v2.0.1（与官方包内 SmileySans-Oblique.ttf.woff2 字节一致）
+   许可：SIL Open Font License 1.1
+   覆盖：9 440 个码位（U+4E00–9FFF 内 8 057 个汉字 + 假名 + 拉丁基本区），**不含繁体字形**。
+
+2) SmileySans-Oblique.t2s.woff2 —— 同上 + 「繁体码位 → 简体字形」cmap 别名
+   生成：python tools/font-t2s-cmap.py（fonttools + zhconv 繁简字表）
+   内容：3 523 个繁体码位指向对应简体字的**同一个 glyph**，字形没有重绘、体积 +14 KB。
+   语义提醒：繁体文案显示出来是**简体字形**（「體驗」写作「体验」的形状），不是繁体字形。
+   许可：仍是 SIL OFL 1.1（未改动字形，只加了 cmap 别名）。
+
+3) MonaspaceXenon-Var.woff2 / MonaspaceXenon-Italic.woff2 —— Monaspace Xenon（拉丁 / 数字）
+   作者：GitHub Next + Lettermatic（https://github.com/githubnext/monaspace）
+   许可：SIL Open Font License 1.1（全文见同目录 LICENSE-Monaspace.txt）
+   覆盖：2 460 个码位，没有任何汉字。
+
+4) NotoSansTC-Fallback.woff2 —— Noto Sans TC 子集（真繁体字形兜底）
+   上游：Google Noto Sans TC Regular（NotoSansTC-Regular，20 745 码位，OFL 1.1）
+   生成：python tools/_archive/build-tc-fallback.py
+   内容：只装「得意黑没有、Noto 有」的 12 569 个码位（汉字 + 扩展 A + 兼容区 + 注音 + 中文标点），
+         woff2 2 002 592 B。简体字轮不到它（得意黑在字体栈前面先命中），
+         只有 1) / 2) 都没覆盖的字（龘鱻麤、港台生僻字、注音符号等）才会取这里的字形。
+   许可：SIL Open Font License 1.1（全文见同目录 LICENSE-NotoSansTC.txt）

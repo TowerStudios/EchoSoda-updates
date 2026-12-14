@@ -1,0 +1,27 @@
+{
+  "name": "@echosoda/data-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "汽水音乐 UI 的独立数据服务：SQLite 音乐库 + HTTP API，不依赖任何 EchoRadio 文件",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "dev": "node --watch src/server.ts",
+    "start": "node src/server.ts",
+    "import": "node src/importer.ts",
+    "import:seed": "node src/importer.ts --seed",
+    "import:echoradio": "node src/importer.ts --echoradio",
+    "selftest": "node src/selftest.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "qrcode-svg": "^1.1.0",
+    "shazam-api": "^0.3.0"
+  }
+}
