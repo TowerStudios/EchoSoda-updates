@@ -80,15 +80,13 @@ async function healthy(timeoutMs = 30_000, watch = null) {
 
 /* ------------------------------ 更新落地 ------------------------------ */
 
-const ALLOWED_PREFIXES = ['web/dist/', 'data-service/src/', 'docs/'];
-const ALLOWED_EXACT = new Set([
-  'package.json',
-  'data-service/package.json',
-  'tools/start.mjs',
-  'tools/serve.mjs',
-  'tools/release.mjs',
-  'README.md',
-]);
+const ALLOWED_PREFIXES = ['web/dist/', 'data-service/src/', 'data-service/seed/', 'docs/'];
+/** 一律按小写比对（清单里的 README.md 之类大写条目也要认） */
+const ALLOWED_EXACT = new Set(
+  ['package.json', 'data-service/package.json', 'tools/start.mjs', 'tools/serve.mjs', 'tools/release.mjs', 'README.md'].map((p) =>
+    p.toLowerCase()
+  )
+);
 const PROTECTED_LOWER = [
   'data-service/data',
   'data-service/.cache',

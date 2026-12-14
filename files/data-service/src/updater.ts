@@ -88,15 +88,13 @@ export interface UpdateCheckResult {
 /* ------------------------------- 基础工具 ------------------------------- */
 
 /** 允许热更新覆盖的白名单（与 release.mjs UPDATABLE 一致），配合 PROTECTED 双重防护 */
-const ALLOWED_PREFIXES = ['web/dist/', 'data-service/src/', 'docs/'];
-const ALLOWED_EXACT = new Set([
-  'package.json',
-  'data-service/package.json',
-  'tools/start.mjs',
-  'tools/serve.mjs',
-  'tools/release.mjs',
-  'README.md',
-]);
+const ALLOWED_PREFIXES = ['web/dist/', 'data-service/src/', 'data-service/seed/', 'docs/'];
+/** 一律按小写比对：Windows 路径大小写不敏感，清单里写 README.md 也得认 */
+const ALLOWED_EXACT = new Set(
+  ['package.json', 'data-service/package.json', 'tools/start.mjs', 'tools/serve.mjs', 'tools/release.mjs', 'README.md'].map((p) =>
+    p.toLowerCase()
+  )
+);
 
 let cachedAppVersion: string | null = null;
 
