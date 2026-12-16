@@ -8,6 +8,7 @@ import type { Db } from './db.ts';
 import { parseJson, scalar, tx } from './db.ts';
 import { detectLanguage, languageSrcOf, normalizeLanguage, type LangSource, type TrackLanguage } from './langdet.ts';
 import { artistKeyOf, cleanMetaOf } from './clean.ts';
+import { ensureSongCatalog } from './catalog.ts';
 import { tagStats, type TagStatsDTO } from './tagdim.ts';
 
 /* ------------------------------- DTO ------------------------------- */
@@ -332,29 +333,44 @@ export function playlistExists(db: Db, id: number): boolean {
  * 统计页「最常听艺人」于是并排出现两行同一个团（用户已反馈）。
  * 现在两者归一个键，展示名选中位数最常见的那个写法（并列时取更短、更干净的）。
  */
-function readArtists(tracks: TrackDTO[], byTi: Map<number, TrackDTO>): ArtistDTO[] {
-  const map = new Map<string, { name: string; list: number[]; spellings: Map<string, number> }>();
-  const order: string[] = [];
-  tracks.forEach((t) => {
-    const key = t.ak || t.a;
-    let a = map.get(key);
+/**
+ * 艺人列表：读 `artists`（歌手表）+ `song_artists`（歌曲↔歌手关系）+ `songs`（歌曲表）——
+ * 见 catalog.ts。合作曲按 artistList 拆开，每位歌手各成一行/一页（`K/DA`、`f(x)` 不拆；
+ * `BIGBANG (빅뱅)` 与 `BIGBANG` 同一个 name_key → 同一位）。按曲目数倒序。
+ *
+ * 注意：**歌手表不是「歌手页上的歌」**——页面那列是歌曲（平台目录 / 本地 ti），
+ * 这张表只存歌手实体本身，歌是通过 song_artists / songs 关联过来的。
+ */
+function readArtists(db: Db, tracks: TrackDTO[], byTi: Map<number, TrackDTO>): ArtistDTO[] {
+  const rows = db
+    .prepare(
+      `SELECT a.id AS aid, a.name AS name, t.ti AS ti
+         FROM artists a
+         JOIN song_artists sa ON sa.artist_id = a.id
+         JOIN songs s ON s.id = sa.song_id
+         JOIN tracks t ON t.song_id = s.id
+        ORDER BY a.id, t.ti`
+    )
+    .all() as unknown as Array<{ aid: number; name: string; ti: number }>;
+  const map = new Map<number, { name: string; list: number[] }>();
+  const order: number[] = [];
+  for (const r of rows) {
+    if (!byTi.get(r.ti)) continue;
+    let a = map.get(r.aid);
     if (!a) {
-      a = { name: t.a, list: [], spellings: new Map() };
-      map.set(key, a);
-      order.push(key);
+      a = { name: r.name, list: [] };
+      map.set(r.aid, a);
+      order.push(r.aid);
     }
-    a.list.push(t.ti);
-    a.spellings.set(t.a, (a.spellings.get(t.a) || 0) + 1);
-  });
+    if (!a.list.includes(r.ti)) a.list.push(r.ti);
+  }
   order.sort((x, y) => map.get(y)!.list.length - map.get(x)!.list.length || (x < y ? -1 : 1));
-  return order.map((key, idx) => {
-    const a = map.get(key)!;
-    // 展示名 = 组内出现最多的写法；并列时取字符更少的那条（`BIGBANG` 胜过 `BIGBANG (빅뱅)`）
-    const name = [...a.spellings.entries()].sort((p, q) => q[1] - p[1] || p[0].length - q[0].length || (p[0] < q[0] ? -1 : 1))[0][0];
+  return order.map((aid, idx) => {
+    const a = map.get(aid)!;
     const first = byTi.get(a.list[0]);
     return {
       idx,
-      name,
+      name: a.name,
       // 不再伪造关注/粉丝/简介：关注与粉丝由前端按真实来源展示（平台免费接口不提供粉丝数时为 0），
       // 简介走 GET /api/artist/info 从网易云取，这里留空。
       following: 0,
@@ -516,11 +532,13 @@ export function readLiked(db: Db): number[] {
 
 /** 组装前端启动所需的整包数据（按 Map<ti> 查曲目，historyDays 只算一次） */
 export function bootstrap(db: Db): BootstrapDTO {
+  // 歌曲表 / 歌手表对齐（tracks 指纹没变就是一条聚合查询，变了才整表重算，见 catalog.ts）
+  ensureSongCatalog(db);
   const tracks = readTracks(db);
   const byTi = new Map<number, TrackDTO>();
   for (const t of tracks) byTi.set(t.ti, t);
   const playlists = readPlaylists(db, byTi);
-  const artists = readArtists(tracks, byTi);
+  const artists = readArtists(db, tracks, byTi);
   const albums = readAlbums(tracks, byTi);
   const history = readHistory(db, byTi);
   const days = historyDays(history);
@@ -863,7 +881,13 @@ export function factoryReset(db: Db): void {
       DELETE FROM tracks; DELETE FROM likes; DELETE FROM play_history; DELETE FROM daily; DELETE FROM profile;
       DELETE FROM source_lock; DELETE FROM local_index; DELETE FROM audio_cache; DELETE FROM audio_blobs;
       DELETE FROM track_tags; DELETE FROM track_calibration; DELETE FROM meta; DELETE FROM sqlite_sequence;
+      DELETE FROM song_artists; DELETE FROM songs; DELETE FROM artists;
     `);
+    try {
+      db.exec(`DELETE FROM mode_mixes;`);
+    } catch {
+      /* 老库还没有 mode_mixes 表时跳过 */
+    }
     try {
       db.exec(`DELETE FROM ai_messages; DELETE FROM ai_threads;`);
     } catch {
@@ -998,8 +1022,21 @@ export function trackForAudio(
  * v7：旧 bvid 线索也纳入版本闸门（此前规则升版后仍拿旧 bvid 直接复用，等于绕过新规则）。
  * v8：B 站查询词洗标点（`!` `?` `:` 会让 B 站搜索 0 结果，见《WHERE IS MY HUSBAND!》）。
  * v9：顺位表新增 qq 档（网易云拿不到可播直链就立刻换 QQ 搜一次）。
+ * v10：艺人分隔口径（f(x) 不再被切成 `f(`）+ 打歌舞台 / 练习室 / 翻跳 / 音译 / AI 换声重制
+ *      这批「不是原唱母带」的印记改为硬剔除 —— v9 解析出来的直链可能正是这些版本，一律作废重解析。
+ * v11：国内平台的「纯音乐 / 晚会节目现场」也纳入剔除（「4 Walls (2016尖叫爱奇艺之夜)」专辑为空、
+ *      时长与原唱同分，v10 会把它当母带），并给「有专辑」的同分候选 +1。
+ * v12：B 站查询词里的艺人保留括号（`4 Walls f` → `4 Walls f(x)`，否则官方 MV 都搜不到）+
+ *      「demo / 小样」纳入非原版剔除。
+ * v13：8D环绕 / 鼓点环绕 / 4K 重构 / 录音棚大声听 一并剔除（同分顶掉母带的那批）。
+ * v14：短曲名（归一后 < 4 字符）只靠包含关系会撞同人曲（「Chu~♡」→「Chu♡Chu♡Chu」），
+ *      没有艺人证据就不认。
+ * v15：and 不再算合作分隔符（RICK AND MORTY → 原先被切成 RICK）。
+ * v16：深度体检修复——补齐 AI/乐谱/器乐/编舞/巡演/二创硬剔除、UP 主与竞争方括号过滤、
+ *      B 站无艺人字段严控与双语别名匹配、Wave0 防 B 站抢跑窗口 700ms、B 站 SSR 兜底与咪咕收紧。
+ * v17：将架子鼓/演奏/独奏/指弹/弹唱/翻弹纳入非原版硬剔除（曲名自身带该词仍例外放行）。
  */
-export const RESOLVER_VERSION = 9;
+export const RESOLVER_VERSION = 17;
 
 export interface AudioCacheRow {
   ti: number;

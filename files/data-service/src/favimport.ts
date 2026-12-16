@@ -20,6 +20,7 @@ import { detectLanguage } from './langdet.ts';
 import { getLock, setLock } from './locks.ts';
 import { rebuildTrackTags } from './tagdim.ts';
 import {
+  bindSingleSourceInPlaylist,
   claimImportedPlaylist,
   isRemoved,
   setOrigin,
@@ -359,20 +360,12 @@ export function importFavorites(db: Db, folder: FavFolder, opts: { name?: string
     claimCreated = claim.created;
     claimAdopted = claim.adopted;
 
-    const maxPos = Number(
-      (
-        db.prepare(`SELECT COALESCE(MAX(position), -1) AS n FROM playlist_tracks WHERE playlist_id = ?`).get(plId) as {
-          n: number;
-        }
-      ).n ?? -1
-    );
-    let position = maxPos + 1;
     let nextTi = Number((db.prepare(`SELECT COALESCE(MAX(ti), -1) + 1 AS n FROM tracks`).get() as { n: number }).n ?? 0);
 
     const findByBvid = db.prepare(`SELECT ti FROM tracks WHERE id = ? LIMIT 1`);
     const currentOf = db.prepare(`SELECT title, artist, raw_title, local_path FROM tracks WHERE ti = ? LIMIT 1`);
     const findSameClean = db.prepare(
-      `SELECT ti, duration, local_path FROM tracks WHERE clean_title = ? AND clean_artist = ? ORDER BY ti LIMIT 1`
+      `SELECT ti, duration, local_path FROM tracks WHERE clean_title = ? AND clean_artist = ? ORDER BY (local_path IS NOT NULL AND local_path <> '') DESC, ti ASC LIMIT 1`
     );
     const inPlaylist = db.prepare(
       `SELECT 1 AS x FROM playlist_tracks pt JOIN tracks t ON t.ti = pt.ti WHERE pt.playlist_id = ? AND t.id = ? LIMIT 1`
@@ -386,7 +379,6 @@ export function importFavorites(db: Db, folder: FavFolder, opts: { name?: string
     const retitleTrack = db.prepare(
       `UPDATE tracks SET title = ?, artist = ?, clean_title = ?, clean_artist = ?, raw_title = ?, artist_src = ? WHERE ti = ?`
     );
-    const addTrack = db.prepare(`INSERT INTO playlist_tracks (playlist_id, position, ti) VALUES (?, ?, ?)`);
 
     for (const m of folder.items) {
       if (!m.available) {
@@ -458,9 +450,15 @@ export function importFavorites(db: Db, folder: FavFolder, opts: { name?: string
           added += 1;
         }
       }
+      // 单歌单单音源 + 本地优先：若歌单里已有本地/更高优等效版本则保留原曲目不加行、不覆盖锁
+      const bound = bindSingleSourceInPlaylist(db, plId, ti);
+      if (bound.deduped) {
+        existingSkipped += 1;
+        continue;
+      }
       // 保护已有本地文件或其他显式锁定的曲目：合并进已有行时若已有其它锁定/本地路径则不强行改锁
       const curLock = getLock(db, ti);
-      const shouldLock = !existingLocal && (!mergedForeign || !curLock);
+      const shouldLock = bound.ti === ti && !existingLocal && (!mergedForeign || !curLock);
       if (shouldLock) {
         try {
           setLock(db, { ti, bvid: m.bvid });
@@ -469,7 +467,6 @@ export function importFavorites(db: Db, folder: FavFolder, opts: { name?: string
           /* bvid 不合法（理论上不会）就只当普通曲目 */
         }
       }
-      addTrack.run(plId, position++, ti);
     }
 
     db.prepare(`UPDATE playlists SET updated_at = ? WHERE id = ?`).run(nowLocal(), plId);

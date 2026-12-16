@@ -10,21 +10,22 @@
  */
 import type { Db } from './db.ts';
 import { tx } from './db.ts';
-import { addTrackToPlaylist, echoHue, nowLocal } from './repo.ts';
+import { echoHue, nowLocal } from './repo.ts';
 import { cleanMetaOf } from './clean.ts';
 import { detectInstrumental } from './instrumental.ts';
 import { detectLanguage } from './langdet.ts';
 import { rebuildTrackTags } from './tagdim.ts';
 import {
-  anchorOf,
+  bindSingleSourceInPlaylist,
   claimImportedPlaylist,
   isRemoved,
   libraryTiIndex,
   playlistKeyIndex,
   setOrigin,
   songKeyOf,
+  sourceRankOf,
 } from './playlistops.ts';
-import { buildMetaIndex, findMergeTarget } from './trackmerge.ts';
+import { buildMetaIndex, findMergeTarget, metaKeyOf } from './trackmerge.ts';
 
 export type ShareProvider = 'netease' | 'qq';
 
@@ -369,7 +370,7 @@ export function importShared(db: Db, pl: SharedPlaylist): ImportSharedResult {
       const cur = inPlaylist.get(key);
       const hit = byKey.get(key);
       if (cur !== undefined) {
-        if (hit !== undefined && anchorOf(db, hit).locked && !anchorOf(db, cur).locked) {
+        if (hit !== undefined && sourceRankOf(db, hit) > sourceRankOf(db, cur)) {
           db.prepare(`UPDATE playlist_tracks SET ti = ? WHERE playlist_id = ? AND ti = ?`).run(hit, pid, cur);
           inPlaylist.set(key, hit);
           upgraded++;
@@ -381,19 +382,23 @@ export function importShared(db: Db, pl: SharedPlaylist): ImportSharedResult {
         continue;
       }
       if (hit !== undefined) {
-        reused++;
-        addTrackToPlaylist(db, pid, hit);
-        inPlaylist.set(key, hit);
-        fixCover(hit, s);
+        const res = bindSingleSourceInPlaylist(db, pid, hit);
+        inPlaylist.set(key, res.ti);
+        if (res.upgraded) upgraded++;
+        else if (res.deduped) existingSkipped++;
+        else reused++;
+        fixCover(res.ti, s);
         continue;
       }
       const merged = findMergeTarget(metaIndex, s.title, s.artist, s.duration, 'external-import');
       if (merged) {
-        reused++;
-        addTrackToPlaylist(db, pid, merged.ti);
-        inPlaylist.set(key, merged.ti);
-        byKey.set(key, merged.ti);
-        fixCover(merged.ti, s);
+        const res = bindSingleSourceInPlaylist(db, pid, merged.ti);
+        inPlaylist.set(key, res.ti);
+        byKey.set(key, res.ti);
+        if (res.upgraded) upgraded++;
+        else if (res.deduped) existingSkipped++;
+        else reused++;
+        fixCover(res.ti, s);
         continue;
       }
       const isInst = detectInstrumental({ title: s.title }) ? 1 : 0;
@@ -412,12 +417,19 @@ export function importShared(db: Db, pl: SharedPlaylist): ImportSharedResult {
         cm.cleanArtist,
         lang
       );
+      const res = bindSingleSourceInPlaylist(db, pid, nextTi);
       byKey.set(key, nextTi);
-      addTrackToPlaylist(db, pid, nextTi);
-      inPlaylist.set(key, nextTi);
+      inPlaylist.set(key, res.ti);
+      const mk = metaKeyOf(s.title, s.artist);
+      if (mk) {
+        const arr = metaIndex.get(mk) ?? [];
+        arr.push({ ti: nextTi, id: '', local_path: null, duration: s.duration > 0 ? s.duration : 0 });
+        metaIndex.set(mk, arr);
+      }
       addedTis.push(nextTi);
       nextTi++;
-      added++;
+      if (res.deduped) existingSkipped++;
+      else added++;
     }
     db.prepare(`UPDATE playlists SET updated_at = ? WHERE id = ?`).run(nowLocal(), pid);
     setOrigin(db, pid, pl.provider, extId, claimTitle);

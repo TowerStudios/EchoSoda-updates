@@ -273,7 +273,7 @@ async function main(): Promise<void> {
     b.playlists.map((p: any) => p.list.length).join('/') === '141/371/254',
     b.playlists.map((p: any) => p.list.length).join('/')
   );
-  check('艺人 411 位', b.stats.artists === 411, `artists=${b.stats.artists}`);
+  check('艺人 474 位（2026-12-15：合作曲拆给每位艺人后从 411 涨到 474）', b.stats.artists === 474, `artists=${b.stats.artists}`);
   /* 艺人分组键：同一个团的不同写法必须归一（B 站导入会写成 `BIGBANG` / `BIGBANG (빅뱅)`） */
   const { artistKeyOf } = await import('./clean.ts');
   check(
@@ -285,18 +285,60 @@ async function main(): Promise<void> {
       artistKeyOf('K/DA, 英雄联盟') !== 'k',
     `${artistKeyOf('BIGBANG (빅뱅)')} | ${artistKeyOf('K/DA, 英雄联盟')}`
   );
+  /* 2026-12-15：合作曲 `A / B`、`A、B`、`A;B` 拆给每位艺人各自一页（以前整串算一个「艺人」 → 歌手页只有 1 首） */
+  const { artistList } = await import('./match.ts');
+  const splitKeys = new Set<string>();
+  for (const t of b.tracks) {
+    const parts = artistList(t.a);
+    for (const p of parts.length ? parts : [t.a]) {
+      const k = artistKeyOf(p) || p;
+      if (k) splitKeys.add(k);
+    }
+  }
   check(
-    '艺人列表按分组键去重：曲目都带 ak，艺人条数 = 不同 ak 的个数',
-    b.tracks.every((t: any) => typeof t.ak === 'string' && t.ak.length > 0) &&
-      b.artists.length === new Set(b.tracks.map((t: any) => t.ak)).size,
-    `${b.artists.length} / ${new Set(b.tracks.map((t: any) => t.ak)).size}`
+    '艺人列表口径：合作曲按 artistList 拆开（K/DA 不拆），艺人条数 = 拆分后去重键数；曲目都还带 ak',
+    b.tracks.every((t: any) => typeof t.ak === 'string' && t.ak.length > 0) && b.artists.length === splitKeys.size,
+    `${b.artists.length} / ${splitKeys.size}`
   );
+  check(
+    '合作曲的艺人是拆开的：`Selena Gomez / Marshmello` 这种说法不会单独成一个「艺人」',
+    !b.artists.some((a: any) => / \/ |、|;/.test(a.name)),
+    b.artists.filter((a: any) => / \/ |、|;/.test(a.name)).map((a: any) => a.name).slice(0, 5).join(' | ') || '(none)'
+  );
+  /* ---- 歌曲表 / 歌手表（catalog.ts）：tracks.song_id → songs.id → artists.id ---- */
+  {
+    const { openDb: openDbCat } = await import('./db.ts');
+    const cdb = openDbCat(TMP_DB);
+    const one = (sql: string) => Number((cdb.prepare(sql).get() as { c?: number } | undefined)?.c ?? 0);
+    const total = one(`SELECT COUNT(*) c FROM tracks`);
+    const linked = one(`SELECT COUNT(*) c FROM tracks WHERE song_id IS NOT NULL`);
+    const songs = one(`SELECT COUNT(*) c FROM songs`);
+    const artistsN = one(`SELECT COUNT(*) c FROM artists`);
+    const rel = one(`SELECT COUNT(*) c FROM song_artists`);
+    const orphan = one(`SELECT COUNT(*) c FROM tracks t LEFT JOIN songs s ON s.id = t.song_id WHERE t.song_id IS NOT NULL AND s.id IS NULL`);
+    const noArtist = one(`SELECT COUNT(*) c FROM songs s LEFT JOIN artists a ON a.id = s.artist_id WHERE a.id IS NULL`);
+    cdb.close();
+    check(
+      '歌曲表 / 歌手表：每首歌都挂在 songs 上（tracks.song_id → songs.id → artists.id），歌手表是实体表、不是「歌手页上的歌」',
+      linked === total && songs > 0 && artistsN > 0 && rel >= total && orphan === 0 && noArtist === 0,
+      JSON.stringify({ total, linked, songs, artists: artistsN, rel, orphan, noArtist })
+    );
+  }
   check('专辑 541 张', b.stats.albums === 541, `albums=${b.stats.albums}`);
   check('喜欢 38 首', b.liked.length === 38, `liked=${b.liked.length}`);
   check('历史 77 条 / 5 个日期分组', b.stats.history === 77 && b.stats.historyDays === 5,
     `${b.stats.history}/${b.stats.historyDays}`);
   check('曲目带色相与渐变', typeof b.tracks[0].hue === 'number' && /^rgb\(/.test(b.tracks[0].c[0]), `${b.tracks[0].hue} ${b.tracks[0].c[0]}`);
   check('每日推荐 15 首', b.daily.tracks.length === 15, `daily=${b.daily.tracks.length}`);
+  const dailyRebuild = await api('/api/daily/rebuild', { method: 'POST', body: JSON.stringify({}) });
+  check(
+    'POST /api/daily/rebuild：自检没登录网易云 → 本机曲库兜底，照样 15 首',
+    dailyRebuild.status === 200 &&
+      dailyRebuild.body?.ok === true &&
+      dailyRebuild.body?.source === 'library' &&
+      dailyRebuild.body?.count === 15,
+    JSON.stringify({ status: dailyRebuild.status, source: dailyRebuild.body?.source, count: dailyRebuild.body?.count, notes: dailyRebuild.body?.notes })
+  );
   check('画像标签非空', Array.isArray(b.profile.tags) && b.profile.tags.length > 0, JSON.stringify(b.profile.tags));
 
   const t1 = await api('/api/tracks/0');
@@ -460,6 +502,42 @@ async function main(): Promise<void> {
   const tgtDup = (await api(`/api/playlists/${tgt}`)).body;
   check('同一首再转一次：去重不重复加行', trDup.body.deduped === true && tgtDup.list.length === 1,
     JSON.stringify({ deduped: trDup.body.deduped, len: tgtDup.list.length }));
+
+  /* ---- 重复曲目：同一首被两次导入留下的行 → /api/library/duplicates + /api/library/dedupe ---- */
+  {
+    const { openDb: openDbDup } = await import('./db.ts');
+    const ddb = openDbDup(TMP_DB);
+    const dTi = Number((ddb.prepare(`SELECT COALESCE(MAX(ti), -1) + 1 AS n FROM tracks`).get() as any).n ?? 0);
+    const insDup = ddb.prepare(
+      `INSERT INTO tracks (ti, id, title, artist, album, duration, cover, hue, tags_json, clean_title, clean_artist, artist_src)
+       VALUES (?, ?, '重复自检曲', '重复自检艺人', ?, ?, '', 12, '[]', '重复自检曲', '重复自检艺人', 'platform')`
+    );
+    insDup.run(dTi, '', '重复自检专辑', 200);
+    insDup.run(dTi + 1, 'bili_BV1dup411c7m', '', 201); // 后一条有 bvid、没专辑 → keeper 应该选它
+    ddb.prepare(`INSERT INTO playlist_tracks (playlist_id, position, ti) VALUES (?, 99, ?)`).run(tgt, dTi);
+    ddb.prepare(`INSERT INTO playlist_tracks (playlist_id, position, ti) VALUES (?, 100, ?)`).run(tgt, dTi + 1);
+    ddb.close();
+
+    const dupList = await api('/api/library/duplicates');
+    const myGroup = dupList.body.groups.find((g: any) => g.tis.includes(dTi) && g.tis.includes(dTi + 1));
+    check(
+      'GET /api/library/duplicates：清洗曲名+清洗艺人相同、时长差 ≤8s → 归一组',
+      myGroup?.tis?.length === 2,
+      JSON.stringify(myGroup || null)
+    );
+
+    const ded = await api('/api/library/dedupe', { method: 'POST', body: JSON.stringify({ tis: [[dTi, dTi + 1]] }) });
+    const afterDed = (await api(`/api/playlists/${tgt}`)).body;
+    const dedGone = (await api(`/api/tracks/${dTi}`)).status;
+    const dedLeft = (await api(`/api/tracks/${dTi + 1}`)).body;
+    check(
+      'POST /api/library/dedupe：合并 1 组、删 1 行，歌单指向 keeper（有 bvid 那条）且不重复',
+      ded.body.ok === true && ded.body.merged === 1 && ded.body.removed === 1 &&
+        dedGone === 404 && dedLeft?.ti === dTi + 1 &&
+        afterDed.list.filter((x: number) => x === dTi || x === dTi + 1).length === 1,
+      JSON.stringify({ merged: ded.body.merged, removed: ded.body.removed, gone: dedGone, left: dedLeft?.ti, tail: afterDed.list.slice(-2) })
+    );
+  }
 
   // 老库路径：歌单改过名、又没有上游身份记录 → 重新导入按「内容重合」认领它（不新建重名歌单）
   const { openDb: openDb2 } = await import('./db.ts');
@@ -1215,6 +1293,15 @@ async function main(): Promise<void> {
   check('B 站标题清洗：括号里的 Hi-Res 噪音不残留半个括号', bc4.title === '千千阙歌' && bc4.artist === '陈慧娴', JSON.stringify(bc4));
   const bc5 = biliMetaMod.cleanBiliTrack('CRAZY — LE SSERAFIM', '浩瀚星空FM');
   check('B 站标题清洗：破折号分隔且 UP 主是电台号', bc5.title === 'CRAZY' && bc5.artist === 'LE SSERAFIM', JSON.stringify(bc5));
+  const bc6 = biliMetaMod.cleanBiliTrack(
+    '《少女乐队的呐喊》官方MV「傷つき傷つけ痛くて辛い」中文字幕（互相伤害 痛苦交加）',
+    '少女乐队的呐喊官方'
+  );
+  check(
+    'B 站标题清洗：尾巴「中文字幕」不当艺人（以前削完字幕剩「中文」）；日文歌名不被繁转简（傷 不变 伤）',
+    bc6.title === '傷つき傷つけ痛くて辛い' && bc6.artist === '少女乐队的呐喊' && bc6.artistFrom === 'uploader',
+    JSON.stringify(bc6)
+  );
 
   const lkFav = favMod.parseFavLink('https://space.bilibili.com/1234567/favlist?fid=987654&ftype=create');  const lkSpace = favMod.parseFavLink('https://space.bilibili.com/1234567/favlist');
   const lkVideo = favMod.parseFavLink('https://www.bilibili.com/video/BV1xx411c7mD');
@@ -2217,7 +2304,7 @@ async function main(): Promise<void> {
    * 由维护与回填逻辑在启动/重置后自己写回，跟用户数据无关（严格断言 meta=0 会和后台回填抢时序，
    * 2026-12-12 抖过一次）。用户态/登录态/订阅/收藏夹身份这些必须一个都不剩。
    */
-  const BOOKKEEPING = new Set(['inst_backfill_v1', 'lang_backfill_v3', 'lyric_cache_v2']);
+  const BOOKKEEPING = new Set(['inst_backfill_v1', 'lang_backfill_v3', 'lyric_cache_v2', 'song_catalog_sig']);
   const leftovers = afterMetaKeys.filter((k) => !BOOKKEEPING.has(k));
   check(
     '出厂重置后：meta 里的用户态/登录态/订阅/收藏夹身份全没了（只剩启动期自记账键）',

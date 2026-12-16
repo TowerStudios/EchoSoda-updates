@@ -39,6 +39,8 @@ function migrate(db: Db): void {
   if (!cols.includes('raw_title')) db.exec(`ALTER TABLE tracks ADD COLUMN raw_title TEXT NOT NULL DEFAULT ''`);
   // 艺人字段的可信度来源（title / uploader / unknown / platform / seed）：校对据此决定要不要把艺人塞进搜索词
   if (!cols.includes('artist_src')) db.exec(`ALTER TABLE tracks ADD COLUMN artist_src TEXT NOT NULL DEFAULT ''`);
+  // 歌曲表（songs）主键：同一首歌的多次导入 → 同一个 song_id（去重靠它，见 catalog.ts）
+  if (!cols.includes('song_id')) db.exec(`ALTER TABLE tracks ADD COLUMN song_id INTEGER`);
   const ac = (db.prepare(`PRAGMA table_info(audio_cache)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!ac.includes('source')) db.exec(`ALTER TABLE audio_cache ADD COLUMN source TEXT`);
   if (!ac.includes('source_id')) db.exec(`ALTER TABLE audio_cache ADD COLUMN source_id TEXT`);
@@ -58,6 +60,7 @@ function migrate(db: Db): void {
     `CREATE INDEX IF NOT EXISTS idx_play_history_ti ON play_history(ti)`,
     `CREATE INDEX IF NOT EXISTS idx_playlist_removals_ext ON playlist_removals(playlist_id, ext_id)`,
     `CREATE INDEX IF NOT EXISTS idx_local_index_norm ON local_index(norm_title, norm_artist)`,
+    `CREATE INDEX IF NOT EXISTS idx_tracks_song ON tracks(song_id)`,
   ];
   for (const sql of idxSql) {
     try {
@@ -67,6 +70,13 @@ function migrate(db: Db): void {
     }
   }
   backfillClean(db);
+  // 清洗元数据口径升版：clean_* 完全由 title/artist 派生，整表重算幂等，
+  // 只靠 meta 里的版本标记保证一辈子只跑一次。
+  // clean_meta_v2：修 primaryArtist 把 f(x) 切成 `f(`、K/DA 切成 `K` 的历史脏值
+  // （脏值会直接显示在列表「歌手」列，也会把 B 站搜索词污染成「初智齿 f(」）。
+  // clean_meta_v3：艺人清洗改为保留括号（f(x) 不再退化成 `f`）；v4：and 不再当合作分隔符（RICK AND MORTY 被切成 RICK）。
+  // clean_meta_v5：剥离前导/尾缀不成对孤立残缺括号（】ROTH BART BARON / 音质】哭泣少女乐队(闺泣）。
+  refreshCleanAll(db, 'clean_meta_v5');
 }
 
 /**
@@ -91,8 +101,32 @@ function backfillClean(db: Db): void {
   }
 }
 
-/** 打开（必要时创建）库，并保证结构存在 */
-export function openDb(file: string = dbPath(), opts: { readOnly?: boolean } = {}): Db {
+/**
+ * 清洗元数据口径升版后的整表重算（`meta` 里留版本标记，一辈子只跑一次）。
+ *
+ * 与 backfillClean 的分工：那个只补「空列」，这里重算**所有行**——清洗口径变了
+ * （例如 primaryArtist 以前把 `f(x)` 切成 `f(`）时，旧值非空但已经是错的。
+ */
+function refreshCleanAll(db: Db, version: string): number {
+  try {
+    const done = (db.prepare(`SELECT value FROM meta WHERE key = ?`).get(version) as { value?: string } | undefined)?.value;
+    if (done) return 0;
+    const rows = db.prepare(`SELECT ti, title, artist FROM tracks`).all() as Array<{ ti: number; title: string; artist: string }>;
+    tx(db, () => {
+      const upd = db.prepare(`UPDATE tracks SET clean_title = ?, clean_artist = ? WHERE ti = ?`);
+      for (const r of rows) {
+        const m = cleanMetaOf(r.title, r.artist);
+        upd.run(m.cleanTitle, m.cleanArtist, r.ti);
+      }
+      db.prepare(`INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'`).run(version);
+    });
+    return rows.length;
+  } catch {
+    return 0;
+  }
+}
+
+/** 打开（必要时创建）库，并保证结构存在 */export function openDb(file: string = dbPath(), opts: { readOnly?: boolean } = {}): Db {
   if (!opts.readOnly) mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file, { readOnly: !!opts.readOnly });
   // 并发读写/只读备份打开时等待最多 5s，避免瞬间抛出 SQLITE_BUSY

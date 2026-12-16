@@ -13,9 +13,9 @@ import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 import type { Db } from './db.ts';
 import { tx } from './db.ts';
-import { addTrackToPlaylist, echoHue, nowLocal } from './repo.ts';
-import { claimImportedPlaylist, isRemoved, setOrigin } from './playlistops.ts';
-import { attachLocalPath, buildMetaIndex, findMergeTarget } from './trackmerge.ts';
+import { echoHue, nowLocal } from './repo.ts';
+import { bindSingleSourceInPlaylist, claimImportedPlaylist, isRemoved, setOrigin } from './playlistops.ts';
+import { attachLocalPath, buildMetaIndex, findMergeTarget, metaKeyOf } from './trackmerge.ts';
 import { hasEmbeddedCover } from './embeddedcover.ts';
 import { cleanMetaOf } from './clean.ts';
 import { detectInstrumental } from './instrumental.ts';
@@ -552,6 +552,9 @@ export async function importFolder(
           target.local_path = f.path;
           mergedTracks++;
           ti = target.ti;
+        } else if (target && target.local_path) {
+          reused++;
+          ti = target.ti;
         } else {
           try {
             const clean = cleanMetaOf(title, artist);
@@ -572,6 +575,12 @@ export async function importFolder(
             );
             ti = nextTi;
             existing.set(key, nextTi);
+            const mk = metaKeyOf(title, artist);
+            if (mk) {
+              const arr = metaIndex.get(mk) ?? [];
+              arr.push({ ti: nextTi, id: '', local_path: f.path, duration: Math.max(0, Math.round(f.duration)) });
+              metaIndex.set(mk, arr);
+            }
             addedTis.push(nextTi);
             nextTi++;
             added++;
@@ -581,8 +590,9 @@ export async function importFolder(
           }
         }
       }
-      addTrackToPlaylist(db, pid, ti);
-      inPlaylist.add(ti);
+      const bound = bindSingleSourceInPlaylist(db, pid, ti);
+      inPlaylist.add(bound.ti);
+      if (bound.deduped) existingSkipped++;
     }
 
     db.prepare(`UPDATE playlists SET updated_at = ? WHERE id = ?`).run(nowLocal(), pid);

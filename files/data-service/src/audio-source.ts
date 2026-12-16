@@ -12,7 +12,7 @@
  * `skipBili=true` 时整条 B 站链路跳过（前端第 2 次自愈重试的 fallback 档）。
  */
 import { resolveByBvid, searchBest } from './bili.ts';
-import { cleanTitle, matchScore, normForMatch, primaryArtist, scoreCandidate } from './match.ts';
+import { cleanTitle, matchScore, normForMatch, primaryArtist, querySafeArtist, scoreCandidate } from './match.ts';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -107,7 +107,7 @@ async function neteasePlayableUrl(signal: AbortSignal, songId: string): Promise<
 export async function sourceNetease(signal: AbortSignal, t: TrackInput): Promise<ResolvedSource | null> {
   const want = normForMatch(t.t);
   if (!want) return null;
-  const q = `${cleanTitle(t.t)} ${cleanTitle(t.a)}`.trim() || cleanTitle(t.t);
+  const q = `${cleanTitle(t.t)} ${querySafeArtist(primaryArtist(t.a))}`.trim() || cleanTitle(t.t);
   const j = await fetchJson(
     signal,
     `https://music.163.com/api/search/get/web?csrf_token=&s=${encodeURIComponent(q)}&type=1&offset=0&limit=10&sub=false`,
@@ -209,7 +209,7 @@ export async function sourceQQ(signal: AbortSignal, t: TrackInput): Promise<Reso
     .map((s: any) => ({
       s,
       score:
-        scoreCandidate(
+        (scoreCandidate(
           t.t,
           t.a,
           t.dur,
@@ -220,7 +220,12 @@ export async function sourceQQ(signal: AbortSignal, t: TrackInput): Promise<Reso
             extra: String(s?.subtitle || ''),
           },
           { instrumental: t.inst === true, tightDur: true }
-        ) ?? 0,
+        ) ?? 0) +
+        /**
+         * 同名同分时「有专辑」的那条更像母带：QQ / 网易云把节目现场、单曲 cut 挂在
+         * 空专辑下（实测「4 Walls (2016尖叫爱奇艺之夜)」专辑为空，时长 204s 与原唱同分）。
+         */
+        (String(s?.albumname || '').trim() ? 1 : 0),
     }))
     .filter((x: { score: number }) => x.score >= 5)
     .sort((a: { score: number }, b: { score: number }) => b.score - a.score);

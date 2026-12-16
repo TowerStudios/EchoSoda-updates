@@ -232,7 +232,8 @@ export async function sourceMigu(t: TrackInput, signal?: AbortSignal): Promise<D
         s,
         score: matchScore(t.t, t.a, t.dur, String(s?.songName || s?.title || ''), String(s?.singerName || ''), 0, undefined, { instrumental: t.inst === true }),
       }))
-      .filter((x) => x.score >= 5)
+      // 咪咕搜索无时长（dur=0），仅凭包含不校验时长极易撞错歌；收紧到 >=6（须精确曲名或带艺人校验强命中）
+      .filter((x) => x.score >= 6)
       .sort((a, b) => b.score - a.score)
       .slice(0, 3);
     const cids = ranked.map(({ s }) => String(s?.copyrightId || s?.id || '')).filter(Boolean);

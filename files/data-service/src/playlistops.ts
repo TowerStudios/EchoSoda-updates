@@ -24,6 +24,8 @@ import type { Db } from './db.ts';
 import { tx } from './db.ts';
 import { addTrackToPlaylist, nowLocal, removeTrackAt } from './repo.ts';
 import { readLockRow, setLock } from './locks.ts';
+import { cleanMetaOf } from './clean.ts';
+import { metaKeyOf } from './trackmerge.ts';
 
 /** 归一化的「同一首歌」键：曲名 + 艺人，空白折叠、转小写 */
 export function songKeyOf(title: string, artist: string): string {
@@ -113,32 +115,56 @@ export function healAnchors(db: Db): { scanned: number; locked: number; skipped:
 
 /* ──────────────────────── 查重用的两个索引 ──────────────────────── */
 
+const UNKNOWN_ARTIST_RE = /^(?:未知艺人|未知歌手|未知作者|unknown(?:\s*artist)?|various\s*artists?|v\.?a\.?)$/i;
+
+/** 音源优先级：本地文件（3）> 显式锁定/B站锚点（2）> 普通在线曲目（1） */
+export function sourceRankOf(db: Db, ti: number): number {
+  const row = db
+    .prepare(`SELECT local_path FROM tracks WHERE ti = ?`)
+    .get(ti) as { local_path?: string | null } | undefined;
+  if (row?.local_path && String(row.local_path).trim()) return 3;
+  if (anchorOf(db, ti).locked) return 2;
+  return 1;
+}
+
 /**
- * 曲库里「归一化 key → ti」，同键多条时**优先带锚点的那条**：
- * 上游重新导入 / 建设时选曲目都走它，避免把无锚点的同名副本当成「已经有了」。
+ * 曲库里「归一化 key → ti」，同键多条时按音源优先级选取（本地文件 > 显式锁定 > 普通在线），
+ * 确保重新导入/查重时本地文件永远不被无本地音源版本覆盖。
  */
 export function libraryTiIndex(db: Db): Map<string, number> {
   const rows = db
     .prepare(
-      `SELECT t.ti AS ti, t.title AS title, t.artist AS artist, t.id AS id,
+      `SELECT t.ti AS ti, t.title AS title, t.artist AS artist, t.id AS id, t.local_path AS local_path,
               (SELECT 1 FROM source_lock sl WHERE sl.ti = t.ti AND sl.locked = 1) AS locked
        FROM tracks t`
     )
-    .all() as Array<{ ti: number; title: string; artist: string; id: string; locked: number | null }>;
+    .all() as Array<{
+    ti: number;
+    title: string;
+    artist: string;
+    id: string;
+    local_path: string | null;
+    locked: number | null;
+  }>;
   const map = new Map<string, number>();
-  const anchored = new Map<number, boolean>();
+  const rankMap = new Map<number, number>();
+  const rankOfRow = (r: { id: string; local_path: string | null; locked: number | null }) => {
+    if (r.local_path && String(r.local_path).trim()) return 3;
+    if (r.locked || bvidOfTrackId(r.id)) return 2;
+    return 1;
+  };
   for (const r of rows) {
     const key = songKeyOf(r.title, r.artist);
-    const isAnchored = Boolean(r.locked) || Boolean(bvidOfTrackId(r.id));
+    const rank = rankOfRow(r);
     const cur = map.get(key);
     if (cur === undefined) {
       map.set(key, r.ti);
-      anchored.set(r.ti, isAnchored);
+      rankMap.set(r.ti, rank);
       continue;
     }
-    if (!anchored.get(cur) && isAnchored) {
+    if (rank > (rankMap.get(cur) ?? 1)) {
       map.set(key, r.ti);
-      anchored.set(r.ti, true);
+      rankMap.set(r.ti, rank);
     }
   }
   return map;
@@ -459,20 +485,95 @@ export function restoreRemovals(db: Db, playlistId: number): { restored: number;
 
 /* ───────────────────────────── 转移 ───────────────────────────── */
 
-/** 目标歌单里代表「同一首歌」的那一行（完全同 ti 优先，其次归一化 key） */
+/** 目标歌单里代表「同一首歌」的那一行（同 ti → 归一化 key → 洁净曲名+已知主艺人双命中；多条时取音源优先级最高者） */
 function findEquivalent(db: Db, playlistId: number, ti: number, key: string): { position: number; ti: number } | null {
   const exact = db
     .prepare(`SELECT position, ti FROM playlist_tracks WHERE playlist_id = ? AND ti = ? ORDER BY position LIMIT 1`)
     .get(playlistId, ti) as { position: number; ti: number } | undefined;
   if (exact) return exact;
+  const target = db
+    .prepare(`SELECT title, artist, duration, is_instrumental FROM tracks WHERE ti = ?`)
+    .get(ti) as { title: string; artist: string; duration: number; is_instrumental: number } | undefined;
+  const wantMetaKey = target ? metaKeyOf(target.title, target.artist) : '';
+  const wantCleanArtist = target ? cleanMetaOf(target.title, target.artist).cleanArtist : '';
+  const canMetaMatch = Boolean(wantMetaKey) && Boolean(wantCleanArtist) && !UNKNOWN_ARTIST_RE.test(wantCleanArtist);
+
   const rows = db
     .prepare(
-      `SELECT pt.position AS position, pt.ti AS ti, t.title AS title, t.artist AS artist
+      `SELECT pt.position AS position, pt.ti AS ti, t.title AS title, t.artist AS artist,
+              t.duration AS duration, t.is_instrumental AS is_instrumental
        FROM playlist_tracks pt JOIN tracks t ON t.ti = pt.ti WHERE pt.playlist_id = ? ORDER BY pt.position`
     )
-    .all(playlistId) as Array<{ position: number; ti: number; title: string; artist: string }>;
-  for (const r of rows) if (songKeyOf(r.title, r.artist) === key) return { position: r.position, ti: r.ti };
-  return null;
+    .all(playlistId) as Array<{
+    position: number;
+    ti: number;
+    title: string;
+    artist: string;
+    duration: number;
+    is_instrumental: number;
+  }>;
+
+  const matches: Array<{ position: number; ti: number }> = [];
+  for (const r of rows) {
+    if (songKeyOf(r.title, r.artist) === key) {
+      matches.push({ position: r.position, ti: r.ti });
+      continue;
+    }
+    if (!canMetaMatch || !target) continue;
+    if (Boolean(r.is_instrumental) !== Boolean(target.is_instrumental)) continue;
+    const rowCleanArtist = cleanMetaOf(r.title, r.artist).cleanArtist;
+    if (!rowCleanArtist || UNKNOWN_ARTIST_RE.test(rowCleanArtist)) continue;
+    if (metaKeyOf(r.title, r.artist) !== wantMetaKey) continue;
+    if (r.duration && target.duration && Math.abs(r.duration - target.duration) > 45) continue;
+    matches.push({ position: r.position, ti: r.ti });
+  }
+  if (!matches.length) return null;
+  if (matches.length === 1) return matches[0];
+  let best = matches[0];
+  let bestRank = sourceRankOf(db, best.ti);
+  for (let i = 1; i < matches.length; i++) {
+    const rank = sourceRankOf(db, matches[i].ti);
+    if (rank > bestRank) {
+      best = matches[i];
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+export interface BindPlaylistResult {
+  position: number;
+  ti: number;
+  inserted: boolean;
+  deduped: boolean;
+  upgraded: boolean;
+}
+
+/**
+ * 同歌单单音源绑定（所有歌单加歌/导入路径的唯一收口）：
+ *   · 歌单里无同一首歌 → 正常加入；
+ *   · 已有同一首歌 → 比较音源优先级（本地 3 > 锁定 2 > 在线 1），高优先级原地替换低优先级，
+ *     否则保留现有单音源、不重复插行。
+ */
+export function bindSingleSourceInPlaylist(db: Db, playlistId: number, ti: number): BindPlaylistResult {
+  const row = readTrack(db, ti);
+  if (!row) throw new Error(`没有 ti=${ti} 的曲目`);
+  return tx(db, () => {
+    const eq = findEquivalent(db, playlistId, ti, songKeyOf(row.title, row.artist));
+    if (!eq) {
+      const position = addTrackToPlaylist(db, playlistId, ti);
+      return { position, ti, inserted: true, deduped: false, upgraded: false };
+    }
+    if (eq.ti === ti) {
+      return { position: eq.position, ti, inserted: false, deduped: true, upgraded: false };
+    }
+    if (sourceRankOf(db, ti) > sourceRankOf(db, eq.ti)) {
+      db.prepare(`UPDATE playlist_tracks SET ti = ? WHERE playlist_id = ? AND position = ?`).run(ti, playlistId, eq.position);
+      db.prepare(`UPDATE playlists SET updated_at = datetime('now','localtime') WHERE id = ?`).run(playlistId);
+      return { position: eq.position, ti, inserted: false, deduped: false, upgraded: true };
+    }
+    return { position: eq.position, ti: eq.ti, inserted: false, deduped: true, upgraded: false };
+  });
 }
 
 export interface TransferResult {
@@ -524,9 +625,7 @@ export function transferTrack(
     } else if (eq.ti === ti) {
       deduped = true;
     } else {
-      const eqAnchor = anchorOf(db, eq.ti);
-      const inAnchor = anchorOf(db, ti);
-      if (!eqAnchor.locked && inAnchor.locked) {
+      if (sourceRankOf(db, ti) > sourceRankOf(db, eq.ti)) {
         db.prepare(`UPDATE playlist_tracks SET ti = ? WHERE playlist_id = ? AND position = ?`).run(ti, targetId, eq.position);
         upgraded = true;
       } else {

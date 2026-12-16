@@ -541,11 +541,11 @@ export async function resolveBySourceAffinity(
 /* ------------------------------ 编排（分级并发 + 优选窗口） ------------------------------ */
 
 const inflight = new Map<number, Promise<PlanSource>>();
-const PRIORITY_GRACE_MS = 200;
+const PRIORITY_GRACE_MS = 700;
 
 /**
- * 按方案 B 顺位解析一首曲目的完整音频流（分级并发对冲：Wave0 0ms 起跑，Wave1 250~350ms 后对冲拉起，
- * 保留 200ms 优选窗口，过窗即用最先就绪的音源并 abort 其余在途请求）。
+ * 按方案 B 顺位解析一首曲目的完整音频流（分级并发对冲：Wave0 官方母带 0ms 起跑，
+ * ytmusic / bili 错峰对冲，保留 700ms 优选窗口防止 B 站抢跑盖掉官方母带）。
  */
 export async function resolvePlanB(track: PlanTrack, opts: PlanOptions = {}): Promise<PlanSource> {
   if (opts.signal?.aborted) throw new PlaybackAborted('TRACK_SWITCHED');
@@ -595,8 +595,9 @@ export async function resolvePlanB(track: PlanTrack, opts: PlanOptions = {}): Pr
           { rungs: pick(['ytmusic']), hedgeMs: 0, onlyAfterPrevEmpty: true },
         ].filter((w) => w.rungs.length > 0)
       : [
-          { rungs: pick(['netease', 'qq', 'bili']), hedgeMs: 0 },
+          { rungs: pick(['netease', 'qq']), hedgeMs: 0 },
           { rungs: pick(['ytmusic']), hedgeMs: 350 },
+          { rungs: pick(['bili']), hedgeMs: 650 },
         ].filter((w) => w.rungs.length > 0);
 
   const raceAc = new AbortController();

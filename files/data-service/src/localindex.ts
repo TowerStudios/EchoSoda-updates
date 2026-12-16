@@ -283,6 +283,7 @@ export function importFile(db: Db, path: string): { ti: number; existed: boolean
     // 先外部导入过的同一首：把 local_path 补到那一行（本地优先，见 trackmerge.ts）
     const target = findMergeTarget(buildMetaIndex(db), meta.title, meta.artist, meta.duration, 'local-import');
     if (target && attachLocalToTrack(db, target.ti, safePath)) return { ti: target.ti, existed: true, merged: true };
+    if (target && target.local_path) return { ti: target.ti, existed: true, merged: false };
     const next = Number((db.prepare(`SELECT COALESCE(MAX(ti), -1) + 1 AS n FROM tracks`).get() as { n: number }).n ?? 0);
     const clean = cleanMetaOf(meta.title, meta.artist);
     db.prepare(

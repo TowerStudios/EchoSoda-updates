@@ -66,6 +66,23 @@ export function stripNoise(s: string): string {
     .trim();
 }
 
+/**
+ * 只削噪声词、**保留括号**的清洗（艺人专用）。
+ *
+ * 曲名里的括号基本都是噪音（`(Hi-Res)` / `【中字】`），但**艺人名里的括号是名字本身**：
+ * `f(x)`、`(G)I-DLE`、`SawanoHiroyuki[nZk]`、`BIGBANG (빅뱅)`。用 stripNoise 洗艺人会得到
+ * `f` / `G` / `SawanoHiroyuki`，歌手列显示不全，搜索词也跟着丢一半。
+ */
+export function stripNoiseKeepBrackets(s: string): string {
+  return toHalfWidth(String(s || ''))
+    .replace(/^[^【\[（(]*?[】\]）)]+/, '') // 剥离前导无配对右括号残片（如 `】ROTH BART BARON`、`音质】哭泣少女乐队`）
+    .replace(/\s*[（(\[【][^）)\]】]*$/, '') // 剥离尾部无配对左括号残片（如 `(闺泣`）
+    .replace(NOISE, ' ')
+    .replace(TAIL_SEP, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 export interface CleanMeta {
   /** 原样标题（给用户看的） */
   displayTitle: string;
@@ -78,7 +95,8 @@ export interface CleanMeta {
 /** 曲目 → 展示名 + 清洗元数据 */
 export function cleanMetaOf(title: string, artist: string): CleanMeta {
   const displayTitle = String(title || '').replace(/\s+/g, ' ').trim();
-  const a = stripNoise(primaryArtist(String(artist || '')));
+  // 艺人保留括号（f(x) / (G)I-DLE / BIGBANG (빅뱅) 的括号是名字的一部分），曲名照旧剥括号噪声
+  const a = stripNoiseKeepBrackets(primaryArtist(String(artist || '')));
   const t = stripNoise(cleanTitle(displayTitle)) || stripNoise(displayTitle) || displayTitle;
   return { displayTitle, cleanTitle: t, cleanArtist: a };
 }

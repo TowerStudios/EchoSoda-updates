@@ -29,6 +29,7 @@ import { cacheStats, clearAudioCache } from './audio-cache.ts';
 import { pingSources, proxyStatus, readProxyConfig, startWithSubscription, writeProxyConfig, stopProxyChild, clearMihomoFiles } from './mihomo.ts';
 import { attachEventsClient, publishEvent, recentEvents } from './events.ts';
 import { importOnlineHit, searchOnline, type OnlineHit } from './musicsearch.ts';
+import { buildMetaIndex, findMergeTarget } from './trackmerge.ts';
 import { albumInfo, artistInfo, backfillCovers } from './platform-info.ts';
 import {
   FavError,
@@ -54,6 +55,23 @@ import { backupBeforeReset } from './backup.ts';
 import { envProxyUrl } from './net.ts';
 import { depsReport } from './deps.ts';
 import { neteaseCookie } from './netease-auth.ts';
+
+/** 请求体里的联网命中（单条 / 批量共用同一个规范化口径） */
+function onlineHitOf(b: Record<string, unknown>): OnlineHit {
+  const s = (v: unknown) => String(v ?? '').trim();
+  return {
+    source: b.source === 'qq' ? 'qq' : 'netease',
+    id: s(b.id),
+    title: s(b.title),
+    artist: s(b.artist),
+    album: s(b.album),
+    duration: Number(b.duration) || 0,
+    cover: s(b.cover),
+    albumId: b.albumId ? s(b.albumId) : undefined,
+    albumMid: b.albumMid ? s(b.albumMid) : undefined,
+    inst: Boolean(b.inst),
+  };
+}
 
 /** 读 B 站收藏夹（带登录态）。需要登录时推 SSE 告警 + 403 `{ needLogin: true }`。 */
 function readFavoritesOf(db: SrvDeps['db'], mediaId: string, pages: number) {
@@ -923,26 +941,50 @@ export function platformRoutes(d: SrvDeps): Route[] {
         if (!q) throw new HttpError(400, 'q 不能为空');
         const raw = ctx.query.limit ? num(ctx.query.limit, 'limit') : 10;
         const limit = Math.min(Math.max(raw, 1), 30);
-        return await searchOnline(q, limit);
+        const r = await searchOnline(q, limit);
+        /**
+         * 给每条联网命中带上本地曲库的 ti（有的话）：
+         * 搜索页那颗「❤️」（直接收藏到「我喜欢的音乐」，不用先播放）靠它判断这首是否已经在库里、
+         * 是否已经点过喜欢。判「同一首」与 importOnlineHit 完全同一套口径（曲名+艺人 / 清洗元数据 + 时长）。
+         */
+        const idx = buildMetaIndex(db);
+        const withTi = (h: OnlineHit): OnlineHit & { ti?: number } => {
+          const merged = findMergeTarget(idx, h.title, h.artist, h.duration, 'external-import');
+          if (merged) return { ...h, ti: merged.ti };
+          const dup = db
+            .prepare(`SELECT ti FROM tracks WHERE lower(title) = lower(?) AND lower(artist) = lower(?) ORDER BY ti LIMIT 1`)
+            .get(h.title, h.artist) as { ti: number } | undefined;
+          return dup ? { ...h, ti: dup.ti } : h;
+        };
+        return { ...r, netease: r.netease.map(withTi), qq: r.qq.map(withTi) };
       },
     },
     {
       method: 'POST',
       path: '/api/search/web/add',
       handler: async (ctx) => {
-        const b = ctx.body || {};
-        const hit: OnlineHit = {
-          source: b.source === 'qq' ? 'qq' : 'netease',
-          id: String(b.id || '').trim(),
-          title: String(b.title || '').trim(),
-          artist: String(b.artist || '').trim(),
-          album: String(b.album || '').trim(),
-          duration: Number(b.duration) || 0,
-          cover: String(b.cover || '').trim(),
-          albumId: b.albumId ? String(b.albumId).trim() : undefined,
-        };
-        if (!hit.id || !hit.title) throw new HttpError(400, 'id / title 必填');
+        const hit = onlineHitOf(ctx.body || {});
         return { ok: true, ...(await importOnlineHit(db, hit)) };
+      },
+    },
+    {
+      /**
+       * 批量入库（歌手页 / 专辑页「播放全部」用）：一次请求把整张平台目录写进曲库，
+       * 返回每条 { ti, existed }。逐条走同一个 importOnlineHit（去重口径一致）。
+       */
+      method: 'POST',
+      path: '/api/search/web/add-batch',
+      handler: async (ctx) => {
+        const raw: unknown[] = Array.isArray(ctx.body?.hits) ? ctx.body!.hits : [];
+        if (!raw.length) throw new HttpError(400, 'hits 不能为空');
+        if (raw.length > 200) throw new HttpError(400, '一次最多 200 首');
+        const items: Array<{ ti: number; existed: boolean }> = [];
+        for (const b of raw) {
+          const hit = onlineHitOf(b as Record<string, unknown>);
+          if (!hit.id || !hit.title) continue;
+          items.push(await importOnlineHit(db, hit));
+        }
+        return { ok: true, items };
       },
     },
     {
@@ -969,13 +1011,15 @@ export function platformRoutes(d: SrvDeps): Route[] {
       },
     },
     {
-      // 专辑真实信息（发行时间/简介/封面：网易云专辑搜索优先，QQ 专辑详情兜底）
+      // 专辑真实信息（发行时间/简介/封面/完整曲目表：网易云专辑搜索优先，QQ 专辑详情兜底）
+      // 两种入口：?name=&artist=（按名找）或 ?id=<网易云专辑 id>（歌手页专辑网格直接进）
       method: 'GET',
       path: '/api/album/info',
       handler: async (ctx) => {
         const name = (ctx.query.name || '').trim();
-        if (!name) throw new HttpError(400, 'name 不能为空');
-        return await albumInfo(db, name, (ctx.query.artist || '').trim());
+        const id = String(ctx.query.id || '').trim();
+        if (!name && !id) throw new HttpError(400, 'name 或 id 至少给一个');
+        return await albumInfo(db, name, (ctx.query.artist || '').trim(), id);
       },
     },
   ];

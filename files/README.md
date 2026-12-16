@@ -53,9 +53,16 @@ pnpm start                # = node tools/start.mjs，单端口 7311，由外层�
 出包与发版流程见 [`docs/发布与热更新.md`](docs/发布与热更新.md)：
 
 ```bash
-node tools/release.mjs --base https://你的静态空间/echosoda
-# → .release/echosoda-<版本>.zip（发给别人） + .release/channel/（传到静态空间当更新通道）
+pnpm exe                    # = node tools/release.mjs --base <GitHub 通道> + node tools/make-exe.mjs
+# → .release/EchoSoda-<版本>.exe（39 MiB 单文件，发给别人只发这一个）
+
+pnpm publish:channel        # 把 .release/channel 推到 GitHub 通道仓库（GitHub Pages 直接对外伺服）
+pnpm check:channel          # 逐个文件核对线上 sha256（更新能不能装成的唯一真凭据）
 ```
+
+更新通道现在是 `https://towerstudios.github.io/EchoSoda-updates`（公开仓库
+[`TowerStudios/EchoSoda-updates`](https://github.com/TowerStudios/EchoSoda-updates)，只放构建产物）。
+对方装上 exe 之后，设置 → 应用更新点一下就能升到你最新推上去的版本。
 
 **数据怎么来（二选一）**
 
@@ -103,16 +110,20 @@ SQLite(library.db) ──repo 读模型──▶ HTTP API ──fetch──▶ R
 | GET/POST/DELETE | `/api/history` | 播放历史（写入后自动重建「最近播放」歌单） |
 | GET | `/api/artists`、`/api/albums` | 聚合索引 |
 | GET | `/api/search?q=` | 搜索（曲目 / 艺人 / 专辑 / 歌单） |
-| GET | `/api/search/web?q=&limit=` | 联网搜索：网易云 + QQ 音乐聚合（独立超时，单源失败不影响另一源与本地搜索） |
+| GET | `/api/search/web?q=&limit=` | 联网搜索：网易云 + QQ 音乐聚合（独立超时，单源失败不影响另一源与本地搜索；已在库的命中带 `ti`） |
 | POST | `/api/search/web/add` | 把一条联网命中写进曲库（按「曲名 + 艺人」去重，返回 `{ti, existed}`；播放走既有 B 站音源管线） |
-| GET | `/api/artist/info?name=` | 艺人真实信息（网易云头像/简介；粉丝数免费接口不提供，恒为 0，不造假） |
-| GET | `/api/album/info?name=&artist=` | 专辑真实信息（发行时间/简介/封面：网易云专辑搜索优先，QQ 专辑详情兜底） |
+| POST | `/api/search/web/add-batch` | 批量入库（歌手页 / 专辑页「播放全部」）：body `{hits:[…]}` → `{ok, items:[{ti, existed}]}`（≤200 条，逐条走同一去重口径） |
+| GET | `/api/artist/info?name=` | 艺人真实信息 + **平台目录**：头像 / 简介 / `songCount`(musicSize) / `albumCount`(albumSize) / `songs`(hotSongs ≤50，带本地 `ti` 标注) / `albums`(hotAlbums ≤30) |
+| GET | `/api/album/info?name=&artist=` 或 `?id=` | 专辑真实信息 + **平台完整曲目表**：发行时间 / 简介 / 封面 / `songs`(网易云 `/api/v1/album/<id>`，QQ 兜底无曲目表) |
 | GET | `/api/lyric/search?q=&artist=&dur=` | 平台歌词（网易云 song/lyric 优先，QQ fcg_query_lyric_new 兜底，LRC 明文） |
 | POST | `/api/covers/backfill` | 手动触发封面回填（把无封面/B 站图床换成主流平台封面；启动时也会后台自动跑） |
 | GET/PUT | `/api/fs/roots` | 本地搜索索引目录（不写死）：查 / 设 roots（PUT 后自动后台重建索引） |
 | POST | `/api/fs/index` | 手动重建本地目录索引（增量：mtime 未变不重读标签） |
 | POST | `/api/fs/import-file` | 本地索引命中后单文件入库（按 `local_path` 去重，返回 `{ti, existed}`） |
-| GET | `/api/daily`、`/api/profile` | 每日推荐 / 画像 |
+| GET | `/api/daily`、`/api/profile` | 每日推荐 / 画像（日推跳过 `play_history` 里听过的） |
+| GET | `/api/modes` | 听歌模式：20 个模式（常用 8 + 探索 12）当天已生成的混排（只读缓存，不联网） |
+| GET | `/api/modes/:key` | 某个模式的当天混排：没有就现场从网易云主题歌单取歌入库（按 `key+date` 缓存，每天换一批） |
+| POST | `/api/modes/:key/refresh` | 强制重刷某个模式的混排 |
 | GET | `/api/img?u=` | 封面反代（带磁盘缓存） |
 | GET | `/api/lyric?u=` | 歌词反代（仅 lrclib.net） |
 | GET | `/api/audio/:ti` | **真音源**：B 站 DASH 音频流代理（支持 Range / seek） |
@@ -136,9 +147,14 @@ SQL 查询毫秒级，点播放才按路径入库）②项目曲库 SQLite ③�
 封面：网易云入库时按歌曲 id 解析，QQ 直接用 `y.gtimg.cn` 图床，统一经 `/api/img` 反代；
 **一律不用 B 站封面**，库里原有的 B 站图床封面由启动时的后台回填任务换成主流平台封面。
 
-**歌手 / 专辑 / 歌词**：不再伪造粉丝数、关注数、「本机曲库收录 N 首」这类占位。歌手页与专辑页
-打开时分别打 `GET /api/artist/info`、`GET /api/album/info` 取真实头像 / 发行时间 / 简介 / 封面
-（网易云优先、QQ 兜底，服务端按 key 缓存 7 天；网易云免费接口不提供粉丝数，取不到就不显示）。
+**歌手 / 专辑 / 歌词**：歌手页与专辑页收录的是**艺人 / 专辑本身在平台上的作品**（不是导入歌单里碰巧带到的那几首）：
+`GET /api/artist/info` 给网易云 hotSongs（最多 50 首）+ hotAlbums（最多 30 张）+ musicSize/albumSize；
+`GET /api/album/info`（`?name=&artist=` 或 `?id=<网易云专辑 id>`）给专辑完整曲目表（网易云 `/api/v1/album/<id>`，
+QQ 兜底只有元数据）。目录行带 `ti` = 本地曲库已有，前端直接播本地行并标「曲库」；没有 `ti` 标「在线」，
+点了先入库（`/api/search/web/add`）再播；「播放全部」走 `add-batch` 一次入完整张目录。
+歌手页的专辑网格点平台专辑进 `#/album/n/<网易云专辑 id>`（`albn:<id>` 视图）。
+网易云免费接口不提供粉丝数（恒为 0，不造假），歌手页的「单曲 / 专辑」数字改用平台 musicSize / albumSize。
+服务端按 key 缓存 7 天（`pi:artist2:*` / `pi:album2:*`，本地 `ti` 标注每次读取时重算）。
 歌词优先 lrclib（既有缓存），lrclib 没命中时回退 `/api/lyric/search`（网易云 song/lyric 优先，
 QQ 歌词兜底），都不取 B 站。
 

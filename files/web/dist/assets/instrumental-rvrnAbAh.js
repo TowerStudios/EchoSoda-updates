@@ -1,0 +1,1 @@
+const t=new RegExp(["instrumental","off[\\s_-]?vocal","\\binst\\.?\\b","karaoke","backing\\s*track","minus\\s*one","no\\s*vocal","伴奏","纯伴奏","消音","无人声","去人声","卡拉\\s*ok","カラオケ","オフボーカル","インスト"].join("|"),"i");function s(...n){const e=n.filter(Boolean).join(" ");return e?new RegExp(t.source,"i").test(e):!1}export{s as d};

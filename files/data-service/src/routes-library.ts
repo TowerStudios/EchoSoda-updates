@@ -7,7 +7,6 @@ import type { Route } from './http.ts';
 import type { SrvDeps } from './srv-deps.ts';
 import { num } from './srv-helpers.ts';
 import { buildAgentBrief, briefMarkdown } from './agentbrief.ts';
-import { ledgerMarkUser, ledgerStats } from './calibration-ledger.ts';
 import {
   createManualBackup,
   exportPlaylistJson,
@@ -19,7 +18,6 @@ import {
 import { upstreamHealthSnapshot } from './upstream-health.ts';
 import { readLyricCache } from './metacache.ts';
 import {
-  addTrackToPlaylist,
   bootstrap,
   clearHistory,
   createPlaylist,
@@ -44,6 +42,7 @@ import {
 import { searchIndex } from './localindex.ts';
 import { calibratePlaylist } from './calibrate.ts';
 import {
+  bindSingleSourceInPlaylist,
   ensureAnchor,
   listRemovals,
   removalCount,
@@ -62,8 +61,11 @@ import {
   applyLanguage,
 } from './langdet.ts';
 import { platformLanguagePlaylist } from './qqsong.ts';
-import { getLock } from './locks.ts';
+import { getLock, lockedCount } from './locks.ts';
+import { CAL_ENGINE, ledgerMarkUser, ledgerStats } from './calibration-ledger.ts';
 import { lyricSearch } from './platform-info.ts';
+import { ensureDaily, rebuildDaily } from './daily.ts';
+import { dedupeLibrary, findDuplicateGroups } from './dedupe.ts';
 import {
   DIM_LABELS,
   TAG_DIMS,
@@ -81,7 +83,18 @@ import {
 export function libraryRoutes(d: SrvDeps): Route[] {
   const { db } = d;
   return [
-    { method: 'GET', path: '/api/bootstrap', handler: () => bootstrap(db) },
+    {
+      /**
+       * 首屏整包：顺带把「今天的日推」补齐（今天已有就直接读库，不联网）。
+       * 链路：网易云每日推荐歌曲 → 网易云推荐歌单 → 本机曲库兜底，见 daily.ts。
+       */
+      method: 'GET',
+      path: '/api/bootstrap',
+      handler: async () => {
+        await ensureDaily(db);
+        return bootstrap(db);
+      },
+    },
 
     {
       method: 'GET',
@@ -257,10 +270,10 @@ export function libraryRoutes(d: SrvDeps): Route[] {
       handler: (ctx) => {
         const id = num(ctx.params.id, 'id');
         const ti = num(String(ctx.body?.ti), 'ti');
-        // 手加到任何歌单都顺手补一次锚点（bili_<bvid> 但老库没锁的曲目）
+        // 手加到任何歌单都顺手补一次锚点（bili_<bvid> 但老库没锁的曲目），并按「单歌单单音源 + 本地优先」落库
         ensureAnchor(db, ti);
-        const position = addTrackToPlaylist(db, id, ti);
-        return { ok: true, position };
+        const bound = bindSingleSourceInPlaylist(db, id, ti);
+        return { ok: true, position: bound.position, ti: bound.ti, deduped: bound.deduped, upgraded: bound.upgraded };
       },
     },
     {
@@ -385,7 +398,33 @@ export function libraryRoutes(d: SrvDeps): Route[] {
       },
     },
 
-    { method: 'GET', path: '/api/daily', handler: () => readDaily(db) },
+    {
+      /** 今天的日推：今天没有就现建（网易云 → 本机曲库兜底），建完再读库 */
+      method: 'GET',
+      path: '/api/daily',
+      handler: async () => {
+        await ensureDaily(db);
+        return readDaily(db);
+      },
+    },
+    {
+      /** 手动重建今天的日推（不看日期，强制重新走一遍网易云）；body 可带 { limit } */
+      method: 'POST',
+      path: '/api/daily/rebuild',
+      handler: async (ctx) => {
+        const limit = ctx.body?.limit != null ? num(ctx.body.limit, 'limit') : undefined;
+        const r = await rebuildDaily(db, limit ? { limit } : {});
+        return {
+          ok: true,
+          date: r.date,
+          modeLabel: r.modeLabel,
+          source: r.source,
+          count: r.tracks.length,
+          tracks: r.tracks,
+          notes: r.notes,
+        };
+      },
+    },
     { method: 'GET', path: '/api/profile', handler: () => readProfile(db) },
 
     /* ------------------------ Agent 简报（统计的机器可读版） ------------------------ */
@@ -572,9 +611,74 @@ export function libraryRoutes(d: SrvDeps): Route[] {
       handler: () => ({ ok: true, ...ledgerStats(db) }),
     },
     {
+      /**
+       * 曲库体检。**前端契约是「summary + 分类数组」**（web/src/api/client.ts libraryHealth）——
+       * 之前直接 `{ ok, ...libraryHealth(db) }` 吐的是扁平的 totalTracks/duplicateGroups/…，
+       * 设置页一点「运行一次曲库全量体检」就 `Cannot read properties of undefined (reading 'tracks')`
+       * → 整页「页面渲染异常」（2026-12-15 用户报）。这里按契约整形，旧的扁平字段原样保留做兼容。
+       */
       method: 'GET',
       path: '/api/library/health',
-      handler: () => ({ ok: true, ...libraryHealth(db) }),
+      handler: () => {
+        const h = libraryHealth(db);
+        return {
+          ok: true,
+          ...h,
+          summary: {
+            tracks: h.totalTracks,
+            localTracks: h.localTracks,
+            lockedTracks: lockedCount(db),
+            duplicateGroups: h.duplicateGroups.length,
+            brokenLocalCount: h.brokenLocalFiles.length,
+            suspectArtistCount: h.suspectTotal,
+            failedAudioCount: h.failedAudio.length,
+          },
+          duplicates: h.duplicateGroups.map((g) => ({
+            key: g.key,
+            title: g.title,
+            artist: g.artist,
+            tis: g.tracks.map((t) => t.ti),
+          })),
+          brokenLocal: h.brokenLocalFiles,
+          suspectArtists: h.suspectArtists.map((s) => ({ ti: s.ti, title: s.t, artist: s.a, artSrc: s.artSrc })),
+          failedAudio: h.failedAudio.map((f) => ({ ti: f.ti, title: f.t, artist: f.a, reason: f.reason, updatedAt: f.updatedAt })),
+          calibration: {
+            engine: CAL_ENGINE,
+            ...h.calibration,
+            conflicts: h.conflictItems.map((c) => ({
+              key: `${c.keyKind}:${c.idKey}`,
+              title: c.title,
+              artist: c.artist,
+              reason: `${c.status}${c.tier ? ` · ${c.tier}` : ''}`,
+              tries: c.tries,
+            })),
+          },
+        };
+      },
+    },
+    {
+      /** 重复曲目分组：同一首歌被两次导入留下的行（按 清洗曲名+清洗艺人 同组、时长差 ≤8s） */
+      method: 'GET',
+      path: '/api/library/duplicates',
+      handler: () => ({ ok: true, groups: findDuplicateGroups(db) }),
+    },
+    {
+      /**
+       * 合并重复曲目：`{ dryRun?: boolean, tis?: number[][] }`
+       * 真合并前先留一份热备份；歌单/喜欢/历史/日推/源锁全部改指 keeper，缺的字段补齐，删掉多余行。
+       */
+      method: 'POST',
+      path: '/api/library/dedupe',
+      handler: (ctx) => {
+        const dryRun = Boolean(ctx.body?.dryRun);
+        const raw = Array.isArray(ctx.body?.tis) ? (ctx.body.tis as unknown[][]) : undefined;
+        const tis = raw
+          ? raw.filter(Array.isArray).map((g) => g.map(Number).filter((n) => Number.isFinite(n)))
+          : undefined;
+        const backup = dryRun ? null : createManualBackup(db);
+        const r = dedupeLibrary(db, { tis, dryRun });
+        return { ok: true, ...r, backup: backup ? backup.dir : null };
+      },
     },
     {
       method: 'GET',

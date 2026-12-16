@@ -62,6 +62,7 @@ function wipe(db: Db): void {
     DELETE FROM tracks; DELETE FROM likes; DELETE FROM play_history; DELETE FROM daily; DELETE FROM profile;
     DELETE FROM source_lock; DELETE FROM audio_cache; DELETE FROM audio_blobs;
     DELETE FROM track_tags; DELETE FROM track_calibration;
+    DELETE FROM mode_mixes;
     DELETE FROM sqlite_sequence WHERE name IN ('playlists','play_history');
   `);
 }

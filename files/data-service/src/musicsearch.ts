@@ -286,7 +286,7 @@ export async function importOnlineHit(db: Db, hit: OnlineHit): Promise<{ ti: num
   const keyT = title.toLowerCase();
   const keyA = artist.toLowerCase();
   const dup = db
-    .prepare(`SELECT ti FROM tracks WHERE lower(title) = ? AND lower(artist) = ? ORDER BY ti LIMIT 1`)
+    .prepare(`SELECT ti FROM tracks WHERE lower(title) = ? AND lower(artist) = ? ORDER BY (local_path IS NOT NULL AND local_path <> '') DESC, ti ASC LIMIT 1`)
     .get(keyT, keyA) as { ti: number } | undefined;
   if (dup) return { ti: dup.ti, existed: true };
 

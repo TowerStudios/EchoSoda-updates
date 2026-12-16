@@ -41,6 +41,17 @@ const TAIL_NOISE =
 const PREFIX_NOISE =
   /大声听|录音棚|百万级?|豪装|耳机|试听|歌词|送给|分享|安利|推荐|必听|私藏|沉浸|车载|循环|纯音乐|无损|合集|歌单|主题曲|片头曲|片尾曲|插曲|推广曲|印象曲/gi;
 
+/**
+ * 「语种 / 字幕」词：`中文字幕`、`中字`、`双语`、`中文版` 这类是标题里的说明，不是歌手名。
+ *
+ * 2026-12-15 实测：`《少女乐队的呐喊》官方MV「傷つき傷つけ痛くて辛い」中文字幕（互相伤害 痛苦交加）`
+ * 的尾巴「中文字幕」被 TAIL_NOISE 削掉「字幕」后剩「中文」，`looksLikeArtist('中文')` 判真，
+ * 于是 tracks.artist 写成了「中文」——歌手列是「中文」、歌词搜索 `曲名 + 中文` 一条都搜不到。
+ * 同批的 754（`…アンサー」中文字幕`）一样中招。
+ */
+const LANG_TOKEN =
+  /^(?:中文|英文|日文|韩文|中字|字幕|双语|中英|中日|中韩|国语|粤语|日语|韩语|英语|中文版|英文版|日文版|韩文版|国语版|粤语版|中字版|双语字幕|中文字幕|无字幕|中英字幕|中日字幕|中韩字幕|中英双字|官方中字|中字版本)$/;
+
 /** 整段标题开头的安利文案（`在百万豪装录音棚大声听…`）：只在后面紧跟拉丁曲名或书名号时才切掉 */
 const LEAD_JUNK = /^(?:在)?[^A-Za-z《「『]{0,12}(?:录音棚|装备|耳机|车载|沉浸式|大声听|百万级?)[^A-Za-z《「『]{0,2}\s*(?=[A-Za-z《「『])/;
 
@@ -72,6 +83,8 @@ function tidy(s: string): string {
   return String(s || '')
     .replace(TAIL_NOISE, '')
     .replace(EDGE_JUNK, '')
+    // 只有右括号、没有左括号的前导残片（`】ROTH BART BARON` / `音质】哭泣少女乐队`）剥掉前缀
+    .replace(/^[^【\[（(「『]*?[】\]）)」』]+/, '')
     // 只有左括号、没有右括号的残片（`Sunset Glow (红霞` 这种）整段丢掉
     .replace(/\s*[（(\[【「『][^）)\]】」』]*$/, '')
     .replace(/[【\[（(「『]$/, '') // 剪到只剩左括号时一起丢掉
@@ -121,6 +134,7 @@ function looksLikeArtist(seg: string, opts: { fromPrefix?: boolean } = {}): bool
   if (/[《》「」『』]/.test(s)) return false;
   PREFIX_NOISE.lastIndex = 0;
   if (PREFIX_NOISE.test(s)) return false;
+  if (LANG_TOKEN.test(s)) return false;
   if (/^(?:版权|高清|自制|转载|侵删|仅供|from|via)/i.test(s)) return false;
   // 括号前的长中文片段基本是「安利文案」而不是艺人
   if (opts.fromPrefix && s.length > 6 && !/[A-Za-z]/.test(s)) return false;
@@ -141,6 +155,7 @@ function artistFromPrefix(prefix: string): string {
   if (rest.length < 2 || rest.length > 20) return '';
   PREFIX_NOISE.lastIndex = 0;
   if (PREFIX_NOISE.test(rest)) return '';
+  if (LANG_TOKEN.test(rest)) return '';
   if (/[。！？!?《》「」『』]/.test(rest)) return '';
   return rest;
 }
@@ -153,14 +168,23 @@ function uploaderUsable(uploader: string): boolean {
 }
 
 /**
+ * 繁转简只给中文标题用：日文题名里的汉字（`傷つき傷つけ痛くて辛い`）一过 tradToSimp
+ * 就变成 `伤つき伤つけ痛くて辛い`——展示的字面被改坏，而且 lrclib/网易云按歌名搜索时
+ * 也搜不到（实测 `傷…` 6 条、`伤…` 0 条）。含假名就整串不转。
+ */
+function simpUnlessJapanese(s: string): string {
+  return /[\u3040-\u30ff]/.test(s) ? s : tradToSimp(s);
+}
+
+/**
  * 主体：B 站视频标题 + UP 主 → 曲名 / 艺人。
  *
  * 纯函数，不联网。前端「解析」预览与导入落库用的是同一个函数，两边口径不会漂。
  */
 export function cleanBiliTrack(rawTitle: string, uploader = ''): BiliCleanMeta {
   const raw = String(rawTitle || '').replace(/\s+/g, ' ').trim();
-  const norm = tidy(tradToSimp(toHalfWidth(decodeEntities(raw)))).replace(LEAD_JUNK, '');
-  const up = tidy(tradToSimp(toHalfWidth(uploader)));
+  const norm = tidy(simpUnlessJapanese(toHalfWidth(decodeEntities(raw)))).replace(LEAD_JUNK, '');
+  const up = tidy(simpUnlessJapanese(toHalfWidth(uploader)));
 
   let title = '';
   let artist = '';

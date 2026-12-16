@@ -10,7 +10,7 @@
  * 索引表 local_index 的 norm_title / norm_artist 是新增列：老库第一次查询时按需补算。
  */
 import type { Db } from './db.ts';
-import { normForMatch, primaryArtist } from './match.ts';
+import { normArtist, normForMatch, primaryArtist, stripTrailingTranslationParen } from './match.ts';
 import { stripNoise } from './clean.ts';
 
 export interface LocalHit {
@@ -28,7 +28,7 @@ export function normLocalTitle(s: string): string {
 }
 
 export function normLocalArtist(s: string): string {
-  return normForMatch(stripNoise(primaryArtist(String(s || ''))));
+  return normArtist(stripTrailingTranslationParen(primaryArtist(String(s || ''))));
 }
 
 /** 把老索引行缺的归一列补上（一次最多补 limit 行，避免卡住请求）

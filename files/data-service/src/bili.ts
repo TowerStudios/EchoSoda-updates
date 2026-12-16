@@ -10,6 +10,7 @@
  *   - /x/web-interface/search/type     200，能按关键词搜到 bvid ✅（给没有 bvid 的曲目兜底）
  *   - 搜索与 playurl 一律补 WBI 签名（w_rid + wts）后更稳，-352 概率明显下降（见 wbi.ts）
  */
+import vm from 'node:vm';
 import { anonCookie, qs, resetAntiBot, wbiSign } from './wbi.ts';
 import { buildQueryLadder, cleanTitle, decodeEntities, primaryArtist, scoreCandidate } from './match.ts';
 
@@ -63,19 +64,29 @@ function withTimeout(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 }
 
-/** 统一 GET：登录态优先，没有就匿名 buvid3/buvid4；-352 / 412 抛 AntiBotError */
-async function biliGet<T>(url: string, timeoutMs = 6_000, signal?: AbortSignal): Promise<T> {
+/** 登录态 Cookie 缺 buvid3 时补并匿名指纹，保证高码率登录态同时具备风控基础字段 */
+async function cookieWithBuvid(forceAnon = false): Promise<string> {
+  const user = currentCookie().trim();
+  if (!user) return anonymousCookie(forceAnon);
+  if (/(?:^|;\s*)buvid3=/i.test(user)) return user;
+  const anon = await anonymousCookie(forceAnon);
+  return anon ? `${user}; ${anon}` : user;
+}
+
+/** 统一 GET：默认登录态+buvid3，公开搜索可走纯匿名态；-352 / 412 / v_voucher 抛 AntiBotError */
+async function biliGet<T>(url: string, timeoutMs = 6_000, signal?: AbortSignal, preferAnon = false): Promise<T> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  const cookie = currentCookie() || (await anonymousCookie());
+  const cookie = preferAnon ? await anonymousCookie() : await cookieWithBuvid();
   const headers: Record<string, string> = { 'user-agent': UA, referer: REFERER };
   if (cookie) headers.cookie = cookie;
   const res = await fetch(url, { headers, signal: withTimeout(timeoutMs, signal) });
   if (res.status === 412 || res.status === 403) throw new AntiBotError(`bili HTTP ${res.status}`);
   if (!res.ok) throw new Error(`bili HTTP ${res.status}`);
-  const json = (await res.json()) as T & { code?: number };
+  const json = (await res.json()) as T & { code?: number; data?: { v_voucher?: string } };
   const code = typeof json?.code === 'number' ? json.code : 0;
   // -352 = 风控校验失败，-412 = 请求被拦截
   if (code === -352 || code === -412 || code === -799) throw new AntiBotError(`bili code=${code}`);
+  if (json?.data?.v_voucher) throw new AntiBotError('bili v_voucher');
   return json;
 }
 
@@ -84,20 +95,21 @@ async function biliGetSigned<T>(
   base: string,
   params: Record<string, string | number>,
   timeoutMs = 6_000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preferAnon = false
 ): Promise<T> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  const cookie = currentCookie() || (await anonymousCookie());
+  const cookie = preferAnon ? await anonymousCookie() : await cookieWithBuvid();
   const url = `${base}?${qs(await wbiSign(params, cookie))}`;
   try {
-    return await biliGet<T>(url, timeoutMs, signal);
+    return await biliGet<T>(url, timeoutMs, signal, preferAnon);
   } catch (err) {
     if (signal?.aborted) throw err;
     if (!(err instanceof AntiBotError)) throw err;
     resetAntiBot();
-    const fresh = currentCookie() || (await anonymousCookie(true));
+    const fresh = preferAnon ? await anonymousCookie(true) : await cookieWithBuvid(true);
     const retryUrl = `${base}?${qs(await wbiSign(params, fresh))}`;
-    return await biliGet<T>(retryUrl, timeoutMs, signal);
+    return await biliGet<T>(retryUrl, timeoutMs, signal, preferAnon);
   }
 }
 
@@ -358,10 +370,88 @@ function parseDur(s: string | undefined): number {
   return parts.reduce((acc, n) => acc * 60 + n, 0);
 }
 
+/** 从 B 站搜索页 SSR HTML 提取 window.__pinia 中的视频条目（纯解析，供兜底与单测共用） */
+export function parseBiliSsrHtml(html: string): SearchCandidate[] {
+  const m = /<script[^>]*>([\s\S]*?window\.__pinia\s*=[\s\S]*?)<\/script>/i.exec(String(html || ''));
+  if (!m) return [];
+  try {
+    const sandbox: { window: { __pinia?: any } } = { window: {} };
+    vm.runInNewContext(m[1], sandbox, { timeout: 800 });
+    const sr = sandbox.window?.__pinia?.searchResponse;
+    if (!sr || typeof sr !== 'object') return [];
+    const buckets: unknown[] = [
+      sr?.searchTypeResponse?.result,
+      sr?.searchAllResponse?.result,
+    ];
+    const items: SearchItem[] = [];
+    for (const bucket of buckets) {
+      if (!Array.isArray(bucket)) continue;
+      for (const entry of bucket) {
+        if (!entry || typeof entry !== 'object') continue;
+        const obj = entry as Record<string, unknown>;
+        if (obj.result_type === 'video' && Array.isArray(obj.data)) {
+          for (const v of obj.data) {
+            if (v && typeof v === 'object') items.push(v as SearchItem);
+          }
+        } else if (typeof obj.bvid === 'string' && (!obj.type || obj.type === 'video' || obj.vtype === 'video')) {
+          items.push(obj as SearchItem);
+        }
+      }
+      if (items.length > 0) break;
+    }
+    const seen = new Set<string>();
+    const out: SearchCandidate[] = [];
+    for (const it of items) {
+      if (!it.bvid || seen.has(it.bvid)) continue;
+      seen.add(it.bvid);
+      const rawDur = it.duration as unknown;
+      const dur = typeof rawDur === 'number' ? rawDur : parseDur(typeof rawDur === 'string' ? rawDur : undefined);
+      out.push({
+        bvid: it.bvid,
+        title: decodeEntities(it.title || '').replace(/<[^>]+>/g, ''),
+        author: it.author || '',
+        duration: dur,
+        play: Number(it.play ?? 0) || 0,
+        like: Number(it.like ?? 0) || 0,
+        typeid: it.typeid === undefined ? undefined : Number(it.typeid),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** 搜索页 SSR 兜底（当 WBI/老搜索接口被 412 或 v_voucher 静默限流时接管） */
+async function searchSsr(keyword: string, limit: number, signal?: AbortSignal): Promise<SearchCandidate[]> {
+  const attempt = async (kw: string): Promise<SearchCandidate[]> => {
+    if (!kw.trim()) return [];
+    const cookie = await anonymousCookie();
+    const headers: Record<string, string> = {
+      'user-agent': UA,
+      referer: 'https://search.bilibili.com/',
+    };
+    if (cookie) headers.cookie = cookie;
+    const res = await fetch(`https://search.bilibili.com/video?keyword=${encodeURIComponent(kw)}`, {
+      headers,
+      signal: withTimeout(6_000, signal),
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    return parseBiliSsrHtml(html).slice(0, limit);
+  };
+  const first = await attempt(keyword);
+  if (first.length > 0) return first;
+  if (/[()（）\[\]【】!！]/.test(keyword)) {
+    const cleaned = keyword.replace(/[()（）\[\]【】!！]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (cleaned && cleaned !== keyword) return attempt(cleaned);
+  }
+  return [];
+}
+
 /**
- * 一次搜索（带 WBI 签名）：
- *   先 `/x/web-interface/wbi/search/type`，风控/失败再退老的 `/x/web-interface/search/type`。
- * 两条都失败就抛错，让上层决定是否下探下一级关键词。
+ * 一次搜索（公开检索优先匿名 buvid3，避免登录态 SESSDATA 触发 v_voucher 软封控）：
+ *   先 `/x/web-interface/wbi/search/type` → 再 `/x/web-interface/search/type` → 都受限则走搜索页 SSR 兜底。
  */
 async function searchOnceRaw(keyword: string, limit: number, signal?: AbortSignal): Promise<SearchCandidate[]> {
   const params = { search_type: 'video', keyword, page: '1', page_size: String(Math.min(limit, 50)) };
@@ -373,8 +463,18 @@ async function searchOnceRaw(keyword: string, limit: number, signal?: AbortSigna
   for (const base of entries) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     try {
-      const json = await biliGetSigned<{ code: number; data?: { result?: SearchItem[] } }>(base, params, 6_000, signal);
-      const items = json.data?.result || [];
+      const json = await biliGetSigned<{ code: number; data?: { result?: SearchItem[]; v_voucher?: string; numResults?: number } }>(
+        base,
+        params,
+        6_000,
+        signal,
+        true
+      );
+      const data = json.data;
+      if (data?.v_voucher || (data && !Array.isArray(data.result) && data.numResults === undefined)) {
+        throw new AntiBotError('bili v_voucher');
+      }
+      const items = data?.result || [];
       return items
         .filter((it) => Boolean(it.bvid))
         .map((it) => ({
@@ -390,6 +490,12 @@ async function searchOnceRaw(keyword: string, limit: number, signal?: AbortSigna
       if (signal?.aborted) throw err;
       lastErr = err;
     }
+  }
+  try {
+    const ssr = await searchSsr(keyword, limit, signal);
+    if (ssr.length > 0) return ssr;
+  } catch (err) {
+    if (signal?.aborted) throw err;
   }
   throw lastErr instanceof Error ? lastErr : new Error('B 站搜索失败');
 }

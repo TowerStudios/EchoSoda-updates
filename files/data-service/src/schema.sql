@@ -227,3 +227,59 @@ CREATE TABLE IF NOT EXISTS track_calibration (
 );
 CREATE INDEX IF NOT EXISTS idx_track_cal_status ON track_calibration(status, engine);
 CREATE INDEX IF NOT EXISTS idx_track_cal_ti ON track_calibration(ti);
+
+-- ---------------------------------------------------------------------------
+-- 歌曲表 / 歌手表（2026-12-15）
+--
+--   tracks   = 一份「可播放的曲目行」：ti 被歌单 / 历史 / 喜欢 / 队列 / 音源缓存引用，一行对应一次导入
+--   songs    = 歌曲本体：同一首歌只有一行（`tracks.song_id` 指同一行 = 同一首，去重看它就够）
+--   artists  = 歌手本体：一位歌手一行（`name_key` = artistKeyOf(name) 归一，BIGBANG / BIGBANG (빅뱅) 同一位）
+--   song_artists = 歌曲 ↔ 歌手的全部关系（合作曲 `A / B` 是两位歌手，`pos=0` 是主艺人）
+--
+-- 三者由 catalog.ts 的 ensureSongCatalog() 维护（tracks 指纹变了才整表重算），
+-- `/api/library/duplicates` 直接按 `tracks.song_id` 归组。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS artists (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT NOT NULL,
+  name_key   TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS songs (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  title      TEXT NOT NULL,
+  title_key  TEXT NOT NULL,
+  artist_id  INTEGER NOT NULL REFERENCES artists(id),
+  artist_key TEXT NOT NULL DEFAULT '',
+  album      TEXT NOT NULL DEFAULT '',
+  duration   INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_songs_key ON songs(title_key, artist_key);
+CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist_id);
+
+CREATE TABLE IF NOT EXISTS song_artists (
+  song_id   INTEGER NOT NULL,
+  artist_id INTEGER NOT NULL,
+  pos       INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (song_id, artist_id)
+);
+CREATE INDEX IF NOT EXISTS idx_song_artists_artist ON song_artists(artist_id);
+
+-- ---------------------------------------------------------------------------
+-- 听歌模式（常用 8 + 探索 12）按天缓存：网易云主题歌单 → 曲库，见 modes.ts
+--   key        = 前端 demo-mode.ts 里的模式 key（familiar / kpop / …）
+--   date       = YYYY-MM-DD：换一天就是新的一批（「每天可以都不一样」）
+--   tracks_json= [{ ti, why }]，why 写来源歌单名
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS mode_mixes (
+  key         TEXT NOT NULL,
+  date        TEXT NOT NULL,
+  name        TEXT NOT NULL DEFAULT '',
+  title       TEXT NOT NULL DEFAULT '',
+  source      TEXT NOT NULL DEFAULT '',
+  tracks_json TEXT NOT NULL DEFAULT '[]',
+  built_at    TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (key, date)
+);

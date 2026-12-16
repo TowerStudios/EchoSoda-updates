@@ -1,13 +1,16 @@
 {
   "name": "echosoda",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.3",
   "description": "汽水音乐 PC 界面 · React 前端 + 独立数据服务（与 EchoRadio 只共享数据，不共享文件）",
   "type": "module",
   "scripts": {
     "start": "node tools/start.mjs",
     "serve": "node tools/serve.mjs",
     "release": "node tools/release.mjs",
+    "exe": "node tools/make-exe.mjs --with-release --base https://towerstudios.github.io/EchoSoda-updates",
+    "publish:channel": "node tools/publish-channel.mjs",
+    "check:channel": "node tools/publish-channel.mjs --check",
     "dev": "node tools/dev.mjs",
     "data": "cd data-service && node src/server.ts",
     "web": "cd web && node node_modules/vite/bin/vite.js",

@@ -42,12 +42,24 @@ import { audioRoutes } from './routes-audio.ts';
 import { recognizeRoutes } from './routes-recognize.ts';
 import { platformRoutes } from './routes-platform.ts';
 import { aidjRoutes } from './routes-aidj.ts';
+import { modeRoutes } from './routes-modes.ts';
 import { appVersion, startAutoUpdateCheck, updateRoutes } from './updater.ts';
 
 const PORT = Number(process.env.ECHOSODA_PORT || 7311);
 const HOST = process.env.ECHOSODA_HOST || '127.0.0.1';
 const CACHE_DIR = resolve(PKG_ROOT, '.cache', 'img');
-const WEB_DIR = process.env.ECHOSODA_WEB_DIR ? resolve(process.env.ECHOSODA_WEB_DIR) : '';
+/**
+ * 静态站点目录：ECHOSODA_WEB_DIR 没给就自动认仓库里的 `web/dist`（存在才认）。
+ *
+ * 2026-12-15 事故：有人手动起 `node src/server.ts` 时没带这个 env，7311 的 `/` 回
+ * `{"error":"no route for GET /"}` —— 页面整张打不开，浏览器里只会看到 404。
+ * 单端口模式下本来就该由它托管前端，默认值补上，env 仍然优先（打包/发布可覆盖）。
+ */
+const WEB_DIR = process.env.ECHOSODA_WEB_DIR
+  ? resolve(process.env.ECHOSODA_WEB_DIR)
+  : existsSync(resolve(PKG_ROOT, '..', 'web', 'dist'))
+    ? resolve(PKG_ROOT, '..', 'web', 'dist')
+    : '';
 
 const db = openDb();
 /** 供自检（selftest）直接驱动缓存池等需要库句柄的纯函数 */
@@ -206,6 +218,7 @@ const routes: import('./http.ts').Route[] = [
   ...recognizeRoutes(deps),
   ...platformRoutes(deps),
   ...aidjRoutes(deps),
+  ...modeRoutes(deps),
   ...updateRoutes(),
 ];
 
