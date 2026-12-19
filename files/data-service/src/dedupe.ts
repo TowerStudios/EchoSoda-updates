@@ -106,10 +106,23 @@ function mergeInto(db: Db, keeper: Row, dupTi: number): boolean {
     playlist_id: number;
     position: number;
   }>;
+  const compacted = new Set<number>();
   for (const row of pt) {
     const hasKeeper = db.prepare(`SELECT 1 FROM playlist_tracks WHERE playlist_id = ? AND ti = ?`).get(row.playlist_id, keeper.ti);
-    if (hasKeeper) db.prepare(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND position = ?`).run(row.playlist_id, row.position);
-    else db.prepare(`UPDATE playlist_tracks SET ti = ? WHERE playlist_id = ? AND position = ?`).run(keeper.ti, row.playlist_id, row.position);
+    if (hasKeeper) {
+      db.prepare(`DELETE FROM playlist_tracks WHERE playlist_id = ? AND position = ?`).run(row.playlist_id, row.position);
+      compacted.add(row.playlist_id);
+    } else {
+      db.prepare(`UPDATE playlist_tracks SET ti = ? WHERE playlist_id = ? AND position = ?`).run(keeper.ti, row.playlist_id, row.position);
+    }
+  }
+  for (const pid of compacted) {
+    const rem = db.prepare(`SELECT ti FROM playlist_tracks WHERE playlist_id = ? ORDER BY position`).all(pid) as unknown as Array<{
+      ti: number;
+    }>;
+    db.prepare(`DELETE FROM playlist_tracks WHERE playlist_id = ?`).run(pid);
+    const ins = db.prepare(`INSERT INTO playlist_tracks (playlist_id, position, ti) VALUES (?, ?, ?)`);
+    rem.forEach((r, i) => ins.run(pid, i, r.ti));
   }
 
   // 2) 喜欢 / 历史
@@ -167,7 +180,9 @@ function mergeInto(db: Db, keeper: Row, dupTi: number): boolean {
   db.prepare(`DELETE FROM audio_blobs WHERE ti = ?`).run(dupTi);
   db.prepare(`DELETE FROM track_tags WHERE ti = ?`).run(dupTi);
   try {
-    db.prepare(`UPDATE track_calibration SET ti = ? WHERE ti = ?`).run(keeper.ti, dupTi);
+    const keeperCal = db.prepare(`SELECT 1 FROM track_calibration WHERE ti = ?`).get(keeper.ti);
+    if (keeperCal) db.prepare(`DELETE FROM track_calibration WHERE ti = ?`).run(dupTi);
+    else db.prepare(`UPDATE track_calibration SET ti = ? WHERE ti = ?`).run(keeper.ti, dupTi);
   } catch {
     /* 账本表可能不存在（老库） */
   }

@@ -2,6 +2,9 @@
  * 曲库域路由：bootstrap / tracks / playlists / likes / history / artists / albums / daily / profile / search / 语种。
  * 行为与原 server.ts 一致，只是搬了家。
  */
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { dbPath } from './db.ts';
 import { HttpError, rawResponse } from './http.ts';
 import type { Route } from './http.ts';
 import type { SrvDeps } from './srv-deps.ts';
@@ -28,6 +31,7 @@ import {
   readDaily,
   readHistorySnapshot,
   readLiked,
+  readLikedCover,
   readPlaylist,
   readPlaylists,
   readProfile,
@@ -35,6 +39,8 @@ import {
   readTracks,
   reorderPlaylist,
   search,
+  setLikedCover,
+  setPlaylistCover,
   unlikeTrack,
   updatePlaylist,
   updateTrackMeta,
@@ -79,6 +85,56 @@ import {
   tagStats,
   trackTags,
 } from './tagdim.ts';
+
+const COVER_FILE_RE = /^(?:pl_\d+|liked)_\d+\.(jpg|png|webp)$/;
+const COVER_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+function playlistCoverDir(): string {
+  return resolve(dirname(dbPath()), 'playlist-covers');
+}
+
+function parseCoverDataUrl(raw: unknown): { buf: Buffer; ext: 'jpg' | 'png' | 'webp' } {
+  const s = String(raw || '').trim();
+  const m = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(s);
+  if (!m) throw new HttpError(400, '封面图只支持 PNG / JPEG / WebP 格式');
+  const mimeSub = m[1].toLowerCase();
+  const ext: 'jpg' | 'png' | 'webp' = mimeSub === 'png' ? 'png' : mimeSub === 'webp' ? 'webp' : 'jpg';
+  const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+  if (!buf.length) throw new HttpError(400, '图片内容为空');
+  if (buf.length > 4 * 1024 * 1024) throw new HttpError(413, '封面图大小不能超过 4MB');
+  return { buf, ext };
+}
+
+function removeOldCoverFile(coverUrl: string | undefined): void {
+  const url = String(coverUrl || '').trim();
+  const prefix = '/api/playlist-cover/';
+  if (!url.startsWith(prefix)) return;
+  const file = url.slice(prefix.length);
+  if (!COVER_FILE_RE.test(file)) return;
+  try {
+    rmSync(resolve(playlistCoverDir(), file), { force: true });
+  } catch {
+    /* 清理旧文件失败不影响主写入 */
+  }
+}
+
+let coverSeq = 0;
+
+function saveCoverFile(prefixName: string, rawDataUrl: unknown, prevUrl?: string): string {
+  const { buf, ext } = parseCoverDataUrl(rawDataUrl);
+  const dir = playlistCoverDir();
+  mkdirSync(dir, { recursive: true });
+  coverSeq = (coverSeq + 1) % 10000;
+  const file = `${prefixName}_${Date.now()}${String(coverSeq).padStart(4, '0')}.${ext}`;
+  const url = `/api/playlist-cover/${file}`;
+  writeFileSync(resolve(dir, file), buf);
+  if (prevUrl && prevUrl !== url) removeOldCoverFile(prevUrl);
+  return url;
+}
 
 export function libraryRoutes(d: SrvDeps): Route[] {
   const { db } = d;
@@ -245,9 +301,70 @@ export function libraryRoutes(d: SrvDeps): Route[] {
       path: '/api/playlists/:id',
       handler: (ctx) => {
         const id = num(ctx.params.id, 'id');
-        if (!playlistExists(db, id)) throw new HttpError(404, `没有 id=${id} 的歌单`);
+        const cur = readPlaylist(db, id);
+        if (!cur) throw new HttpError(404, `没有 id=${id} 的歌单`);
+        if (cur.customCover) removeOldCoverFile(cur.cv);
         deletePlaylist(db, id);
         return { ok: true };
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/playlist-cover/:file',
+      handler: (ctx) => {
+        const file = String(ctx.params.file || '').trim();
+        const m = COVER_FILE_RE.exec(file);
+        if (!m) throw new HttpError(404, '封面文件不存在');
+        const full = resolve(playlistCoverDir(), file);
+        if (!existsSync(full)) throw new HttpError(404, '封面文件不存在');
+        return rawResponse(readFileSync(full), {
+          'content-type': COVER_MIME[m[1]] || 'application/octet-stream',
+          'cache-control': 'public, max-age=31536000, immutable',
+        });
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/playlists/:id/cover',
+      handler: (ctx) => {
+        const id = num(ctx.params.id, 'id');
+        const cur = readPlaylist(db, id);
+        if (!cur) throw new HttpError(404, `没有 id=${id} 的歌单`);
+        const url = saveCoverFile(`pl_${id}`, ctx.body?.dataUrl, cur.customCover ? cur.cv : undefined);
+        setPlaylistCover(db, id, url);
+        return { ok: true, cover: url, playlist: readPlaylist(db, id) };
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/api/playlists/:id/cover',
+      handler: (ctx) => {
+        const id = num(ctx.params.id, 'id');
+        const cur = readPlaylist(db, id);
+        if (!cur) throw new HttpError(404, `没有 id=${id} 的歌单`);
+        if (cur.customCover) removeOldCoverFile(cur.cv);
+        setPlaylistCover(db, id, '');
+        return { ok: true, playlist: readPlaylist(db, id) };
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/liked/cover',
+      handler: (ctx) => {
+        const prev = readLikedCover(db);
+        const url = saveCoverFile('liked', ctx.body?.dataUrl, prev);
+        setLikedCover(db, url);
+        return { ok: true, likedCover: url };
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/api/liked/cover',
+      handler: () => {
+        const prev = readLikedCover(db);
+        if (prev) removeOldCoverFile(prev);
+        setLikedCover(db, '');
+        return { ok: true, likedCover: '' };
       },
     },
     {

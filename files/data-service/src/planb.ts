@@ -16,7 +16,7 @@
  */
 import type { Db } from './db.ts';
 import { directFetch, getProxyEndpoint } from './net.ts';
-import { cleanTitle, primaryArtist, scoreCandidate, tradToSimp, toHalfWidth } from './match.ts';
+import { cleanTitle, primaryArtist, querySafeArtist, scoreCandidate, tradToSimp, toHalfWidth } from './match.ts';
 import { resolveQQByMid, sourceBili, sourceQQ } from './audio-source.ts';
 import { resolveByBvid, resolveByBvidCid } from './bili.ts';
 import { resolveKuwoById, resolveMiguById, sourceKuwo, sourceMigu, type DomesticSource } from './domestic.ts';
@@ -161,7 +161,7 @@ interface NeteaseCandidate {
 async function neteaseSearch(t: PlanTrack, signal?: AbortSignal): Promise<NeteaseCandidate[]> {
   if (!allowUpstream('netease').ok) return [];
   const cookie = neteaseCookie();
-  const q1 = `${cleanTitle(t.t)} ${primaryArtist(t.a)}`.trim() || cleanTitle(t.t);
+  const q1 = `${cleanTitle(t.t)} ${querySafeArtist(primaryArtist(t.a))}`.trim() || cleanTitle(t.t);
   const q2 = tradToSimp(toHalfWidth(cleanTitle(t.t))).trim();
   const queries = q2 && q2 !== q1 ? [q1, q2] : [q1];
 

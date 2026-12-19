@@ -3,7 +3,7 @@
  * B 站收藏夹导入、分享导入、本地文件夹导入、本地索引、封面 4 级链、歌词偏移、缓存池、代理内核、SSE。
  */
 import { rmSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { HttpError, corsHeadersFor, rawResponse, type Route } from './http.ts';
 import type { SrvDeps } from './srv-deps.ts';
 import { num } from './srv-helpers.ts';
@@ -30,7 +30,9 @@ import { pingSources, proxyStatus, readProxyConfig, startWithSubscription, write
 import { attachEventsClient, publishEvent, recentEvents } from './events.ts';
 import { importOnlineHit, searchOnline, type OnlineHit } from './musicsearch.ts';
 import { buildMetaIndex, findMergeTarget } from './trackmerge.ts';
-import { albumInfo, artistInfo, backfillCovers } from './platform-info.ts';
+import { albumInfo, artistInfo, artistSongs, backfillCovers, findOnlineArtist } from './platform-info.ts';
+import { dbPath } from './db.ts';
+import { cleanTitle, normArtist, normForMatch, primaryArtist, stripTrailingTranslationParen } from './match.ts';
 import {
   FavError,
   fetchFavorites,
@@ -50,7 +52,7 @@ import { calibrateOne } from './calibrate.ts';
 import { importShared, pickUrl, resolveNeteasePlaylist, resolveShared } from './shareimport.ts';
 import { hydrateNorms, findLocalByMeta } from './localmatch.ts';
 import { lockedCount } from './locks.ts';
-import { trackForAudio, factoryReset } from './repo.ts';
+import { trackForAudio, factoryReset, readFailedAudioMap } from './repo.ts';
 import { backupBeforeReset } from './backup.ts';
 import { envProxyUrl } from './net.ts';
 import { depsReport } from './deps.ts';
@@ -328,6 +330,11 @@ export function platformRoutes(d: SrvDeps): Route[] {
          */
         try {
           rmSync(imageCacheDir(), { recursive: true, force: true });
+        } catch {
+          /* 占用中：跳过，不影响重置 */
+        }
+        try {
+          rmSync(resolve(dirname(dbPath()), 'playlist-covers'), { recursive: true, force: true });
         } catch {
           /* 占用中：跳过，不影响重置 */
         }
@@ -939,24 +946,106 @@ export function platformRoutes(d: SrvDeps): Route[] {
       handler: async (ctx) => {
         const q = (ctx.query.q || '').trim();
         if (!q) throw new HttpError(400, 'q 不能为空');
-        const raw = ctx.query.limit ? num(ctx.query.limit, 'limit') : 10;
-        const limit = Math.min(Math.max(raw, 1), 30);
-        const r = await searchOnline(q, limit);
-        /**
-         * 给每条联网命中带上本地曲库的 ti（有的话）：
-         * 搜索页那颗「❤️」（直接收藏到「我喜欢的音乐」，不用先播放）靠它判断这首是否已经在库里、
-         * 是否已经点过喜欢。判「同一首」与 importOnlineHit 完全同一套口径（曲名+艺人 / 清洗元数据 + 时长）。
-         */
+        const rawLimit = ctx.query.limit ? num(ctx.query.limit, 'limit') : 30;
+        const limit = Math.min(Math.max(rawLimit, 1), 50);
+        const rawOffset = ctx.query.offset ? num(ctx.query.offset, 'offset') : 0;
+        const offset = Math.min(Math.max(rawOffset, 0), 2000);
+        const artistId = (ctx.query.artistId || '').trim();
+
         const idx = buildMetaIndex(db);
-        const withTi = (h: OnlineHit): OnlineHit & { ti?: number } => {
-          const merged = findMergeTarget(idx, h.title, h.artist, h.duration, 'external-import');
-          if (merged) return { ...h, ti: merged.ti };
-          const dup = db
-            .prepare(`SELECT ti FROM tracks WHERE lower(title) = lower(?) AND lower(artist) = lower(?) ORDER BY ti LIMIT 1`)
-            .get(h.title, h.artist) as { ti: number } | undefined;
-          return dup ? { ...h, ti: dup.ti } : h;
+        const failedMap = readFailedAudioMap(db);
+        const dupStmt = db.prepare(
+          `SELECT ti FROM tracks WHERE lower(title) = lower(?) AND lower(artist) = lower(?)
+           ORDER BY (local_path IS NOT NULL AND local_path <> '') DESC, ti ASC LIMIT 1`
+        );
+        const withTi = (h: OnlineHit & { ti?: number }): OnlineHit & { ti?: number } => {
+          let ti = h.ti;
+          if (ti === undefined) {
+            const merged = findMergeTarget(idx, h.title, h.artist, h.duration, 'external-import');
+            if (merged) ti = merged.ti;
+            else {
+              const dup = dupStmt.get(h.title, h.artist) as { ti: number } | undefined;
+              if (dup) ti = dup.ti;
+            }
+          }
+          if (ti === undefined) return h;
+          const noAudio = failedMap.get(ti) || h.noAudio;
+          return noAudio ? { ...h, ti, noAudio } : { ...h, ti };
         };
-        return { ...r, netease: r.netease.map(withTi), qq: r.qq.map(withTi) };
+
+        // 指定了艺人 id 的翻页请求：直接走艺人全量单曲分页
+        if (artistId && /^\d+$/.test(artistId)) {
+          const ar = await artistSongs(db, { id: artistId, name: q, offset, limit });
+          return {
+            q,
+            netease: ar.songs.map(withTi),
+            qq: [],
+            errors: [],
+            hasMore: ar.more,
+            total: ar.total,
+            artistId: ar.artistId,
+          };
+        }
+
+        // 首屏未指定 artistId 时，并行探测是否精准搜到了某位歌手
+        const [r, matchedArtist] = await Promise.all([
+          searchOnline(q, limit, offset),
+          offset === 0 ? findOnlineArtist(q) : Promise.resolve(null),
+        ]);
+
+        let netease = r.netease;
+        let hasMore = Boolean(r.hasMore);
+        let total = Number(r.total || 0);
+        let resolvedArtistId: string | undefined;
+
+        if (matchedArtist?.id && offset === 0) {
+          const ar = await artistSongs(db, { id: matchedArtist.id, name: matchedArtist.name, offset: 0, limit: 50 });
+          if (ar.songs.length) {
+            const merged: OnlineHit[] = [];
+            const seenKey = new Set<string>();
+            const seenMeta: Array<{ k: string; d: number }> = [];
+            const pushUnique = (h: OnlineHit) => {
+              const idKey = `${h.source}:${h.id}`;
+              if (seenKey.has(idKey)) return;
+              const mk = `${normForMatch(cleanTitle(h.title))}|${normArtist(stripTrailingTranslationParen(primaryArtist(h.artist)))}`;
+              const dur = Number(h.duration || 0);
+              const dupMeta = seenMeta.some((x) => x.k === mk && (!x.d || !dur || Math.abs(x.d - dur) <= 8));
+              if (dupMeta) return;
+              seenKey.add(idKey);
+              seenMeta.push({ k: mk, d: dur });
+              merged.push(h);
+            };
+            for (const s of ar.songs) pushUnique(s);
+            for (const s of r.netease) pushUnique(s);
+            netease = merged;
+            resolvedArtistId = ar.artistId;
+            hasMore = ar.more || hasMore;
+            if (ar.total > total) total = ar.total;
+          }
+        }
+
+        return {
+          ...r,
+          netease: netease.map(withTi),
+          qq: r.qq.map(withTi),
+          hasMore,
+          total,
+          ...(matchedArtist ? { artist: matchedArtist } : {}),
+          ...(resolvedArtistId ? { artistId: resolvedArtistId } : {}),
+        };
+      },
+    },
+    {
+      // 歌手全量单曲分页（免登录：网易云 /api/v1/artist/songs，QQ 搜索兜底）
+      method: 'GET',
+      path: '/api/artist/songs',
+      handler: async (ctx) => {
+        const name = (ctx.query.name || '').trim();
+        const id = (ctx.query.id || '').trim();
+        if (!name && !id) throw new HttpError(400, 'name 或 id 至少给一个');
+        const offset = ctx.query.offset ? Math.max(0, num(ctx.query.offset, 'offset')) : 0;
+        const limit = ctx.query.limit ? Math.min(Math.max(num(ctx.query.limit, 'limit'), 1), 100) : 50;
+        return { ok: true, ...(await artistSongs(db, { name, id, offset, limit })) };
       },
     },
     {

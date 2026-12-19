@@ -13,7 +13,7 @@ import { clearLock, getLock, lockedCount, readLockRow, setLock } from './locks.t
 import { localPathOf } from './localfiles.ts';
 import { healAnchors } from './playlistops.ts';
 import { classifyRouteLanguage, planFor, RUNG_LABEL } from './planb.ts';
-import { trackForAudio, readAudioCache, writeAudioCache } from './repo.ts';
+import { trackForAudio, readAudioCache, writeAudioCache, RESOLVER_VERSION } from './repo.ts';
 import { ensureStream, preemptPrefetch, prefetchStream, rethrowPlaybackAbort, type StreamInfo } from './srv-audio-resolve.ts';
 import { audioHealth } from './audio-health.ts';
 import { audioFileForTrack, recognizerState, recognizeFile } from './recognize.ts';
@@ -102,7 +102,7 @@ export function audioRoutes(d: SrvDeps): Route[] {
         preemptPrefetch(ti);
         const job = beginPlayJob(playEpochOf(ctx), ti);
         const before = readAudioCache(db, ti);
-        const wasCached = Boolean(!refresh && before?.stream_url && streamStillValid(before.expires_at));
+        const wasCached = Boolean(!refresh && before?.stream_url && streamStillValid(before.expires_at) && Number(before?.resolver_version || 0) >= RESOLVER_VERSION);
         let s: StreamInfo;
         try {
           s = await ensureStream(db, ti, refresh, { skipBili: fallback, signal: job.ac.signal });

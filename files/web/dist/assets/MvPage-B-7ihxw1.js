@@ -1,0 +1,1 @@
+import{j as r}from"./vendor-react-DdH3kuIn.js";import{c as o}from"./index-Bze-X4RL.js";import"./vendor-CoSDG3-6.js";import"./mobile-DwRCNMtD.js";function s({idx:t}){return r.jsx(o,{title:"MV",source:"mvPageHTML() @ 9635（原型是占位页）"})}export{s as MvPage};

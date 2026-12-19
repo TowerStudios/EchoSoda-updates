@@ -204,8 +204,8 @@ export async function ensureStream(db: Db, ti: number, force = false, opts: Ensu
   const promise = (async (): Promise<StreamInfo> => {
     try {
       const planTrack = { ti, id: t.id, t: t.t, a: t.a, dur: t.dur, inst: t.inst, lang: t.lang };
-      // 源亲和直连：如果历史上成功过（且规则版本达标），直链过期时先按平台 ID 直取，跳过全网搜索
-      if (rowVersionOk && row?.source && (row.source_id || row.bvid) && (!opts.skipBili || row.source !== 'bili')) {
+      // 源亲和直连：如果历史上成功过（且规则版本达标，且非显式 ?refresh=1 强制重解析），直链过期时先按平台 ID 直取，跳过全网搜索
+      if (!force && rowVersionOk && row?.source && (row.source_id || row.bvid) && (!opts.skipBili || row.source !== 'bili')) {
         const directHit = await resolveBySourceAffinity(
           { source: row.source, sourceId: row.source_id, bvid: row.bvid, cid: row.cid },
           planTrack,
@@ -232,7 +232,7 @@ export async function ensureStream(db: Db, ti: number, force = false, opts: Ensu
         // 只有非锁定曲目才把历史 bvid 当「优先解析线索」；锁定曲目上面已经处理过。
         // 且线索本身也要过版本闸门：旧规则搜出来的 bvid 可能就是错版本（B 站 `[重混]` 之类），
         // 拿它当线索会绕过新规则直接复用 —— 规则升版后必须让它重新搜。
-        boundBvid: opts.skipBili || lock?.bvid ? null : rowVersionOk ? (row?.bvid ?? null) : null,
+        boundBvid: force || opts.skipBili || lock?.bvid ? null : rowVersionOk ? (row?.bvid ?? null) : null,
         refresh: force,
         skipBili: opts.skipBili,
         signal: sharedAc.signal,

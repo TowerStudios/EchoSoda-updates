@@ -1,7 +1,7 @@
 {
   "name": "echosoda",
   "private": true,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "汽水音乐 PC 界面 · React 前端 + 独立数据服务（与 EchoRadio 只共享数据，不共享文件）",
   "type": "module",
   "scripts": {

@@ -6,7 +6,7 @@
  * 都返回 null，让方案 B 继续往下滑一格 —— 这里不弹错、不重试。
  */
 import { directFetch } from './net.ts';
-import { cleanTitle, matchScore, primaryArtist } from './match.ts';
+import { cleanTitle, matchScore, primaryArtist, querySafeArtist } from './match.ts';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
@@ -40,7 +40,7 @@ function ttl(ms = 30 * 60 * 1000): string {
 
 function query(t: TrackInput): string {
   const title = cleanTitle(t.t);
-  const artist = primaryArtist(t.a);
+  const artist = querySafeArtist(primaryArtist(t.a));
   return `${title} ${artist}`.trim() || title;
 }
 

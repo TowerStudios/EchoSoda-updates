@@ -52,6 +52,9 @@ function migrate(db: Db): void {
   const li = (db.prepare(`PRAGMA table_info(local_index)`).all() as Array<{ name: string }>).map((c) => c.name);
   if (!li.includes('norm_title')) db.exec(`ALTER TABLE local_index ADD COLUMN norm_title TEXT NOT NULL DEFAULT ''`);
   if (!li.includes('norm_artist')) db.exec(`ALTER TABLE local_index ADD COLUMN norm_artist TEXT NOT NULL DEFAULT ''`);
+  // 自定义歌单封面图（允许用户为任何歌单上传封面）
+  const plCols = (db.prepare(`PRAGMA table_info(playlists)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!plCols.includes('cover')) db.exec(`ALTER TABLE playlists ADD COLUMN cover TEXT NOT NULL DEFAULT ''`);
   // 新列建完才能建索引（老库升级时 schema.sql 阶段还没有这两列）
   const idxSql = [
     `CREATE INDEX IF NOT EXISTS idx_tracks_clean ON tracks(clean_title, clean_artist)`,

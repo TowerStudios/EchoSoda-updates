@@ -14,10 +14,11 @@ import type { Db } from './db.ts';
 // 本地文件内嵌封面判定（本地优先：文件里有图就不要用在线图盖掉）
 import { hasEmbeddedCover } from './embeddedcover.ts';
 // 匹配口径统一在 match.ts（bili / audio-source / 平台元数据共用同一套）
-import { cleanTitle, decodeEntities, matchScore, normArtist, normForMatch, primaryArtist, querySafeArtist } from './match.ts';
-import { type OnlineHit, neteaseSongCover, searchNetease, searchQQ } from './musicsearch.ts';
+import { cleanTitle, decodeEntities, matchScore, normArtist, normForMatch, primaryArtist, querySafeArtist, stripTrailingTranslationParen } from './match.ts';
+import { type OnlineArtistMatch, type OnlineHit, neteaseSongCover, searchNetease, searchQQ } from './musicsearch.ts';
 // 平台目录行的「本地曲库已有」标注：与联网入库同一套归一键（cleanTitle + 主艺人）
 import { buildMetaIndex, metaKeyOf } from './trackmerge.ts';
+import { readFailedAudioMap } from './repo.ts';
 import { detectInstrumental } from './instrumental.ts';
 import { neteaseCookie } from './netease-auth.ts';
 import { readLyricCache, writeLyricCache } from './metacache.ts';
@@ -116,6 +117,8 @@ export interface ArtistInfo {
   intro: string;
   fans: number;
   source: string;
+  /** 平台侧艺人 id（网易云数字 id 或 QQ singerMid） */
+  artistId?: string;
   /** 平台侧该艺人的歌曲总数（网易云 musicSize）；0 = 拿不到 */
   songCount: number;
   /** 平台侧该艺人的专辑总数（网易云 albumSize）；0 = 拿不到 */
@@ -153,6 +156,7 @@ function neteaseSong(s: any): CatalogSong | null {
   const durMs = Number(s?.duration ?? s?.dt ?? 0);
   const alia = Array.isArray(s?.alia) ? s.alia.map(String) : [];
   const tns = Array.isArray(s?.tns) ? s.tns.map(String) : [];
+  const privSt = s?.privilege?.st;
   return {
     source: 'netease',
     id,
@@ -163,6 +167,7 @@ function neteaseSong(s: any): CatalogSong | null {
     duration: Math.max(0, Math.round(durMs / 1000)),
     cover: typeof album?.picUrl === 'string' ? album.picUrl : '',
     inst: detectInstrumental({ title, alias: [...alia, ...tns] }),
+    ...(typeof privSt === 'number' && privSt < 0 ? { noCopyright: true } : {}),
   };
 }
 
@@ -182,7 +187,7 @@ function dedupeCatalogSongs(songs: CatalogSong[]): CatalogSong[] {
   const out: CatalogSong[] = [];
   const seen: Array<{ k: string; d: number }> = [];
   for (const s of songs) {
-    const k = `${normForMatch(cleanTitle(s.title))}|${normArtist(primaryArtist(s.artist))}`;
+    const k = `${normForMatch(cleanTitle(s.title))}|${normArtist(stripTrailingTranslationParen(primaryArtist(s.artist)))}`;
     const d = Number(s.duration || 0);
     const dup = seen.find((x) => x.k === k && (!x.d || !d || Math.abs(x.d - d) <= 8));
     if (dup) continue;
@@ -192,18 +197,25 @@ function dedupeCatalogSongs(songs: CatalogSong[]): CatalogSong[] {
   return out;
 }
 
-function annotateLocalTis(db: Db, songs: CatalogSong[]): CatalogSong[] {  if (!songs.length) return songs;
+function annotateLocalTis(db: Db, songs: CatalogSong[]): CatalogSong[] {
+  if (!songs.length) return songs;
   let index: ReturnType<typeof buildMetaIndex> | null = null;
+  const failedMap = readFailedAudioMap(db);
   const exact = db.prepare(
     `SELECT ti FROM tracks WHERE lower(title) = ? AND lower(artist) = ?
      ORDER BY (local_path IS NOT NULL AND local_path <> '') DESC, ti ASC LIMIT 1`
   );
+  const attach = (s: CatalogSong, ti: number | undefined): CatalogSong => {
+    if (ti === undefined) return { ...s, ti: undefined };
+    const noAudio = failedMap.get(ti);
+    return noAudio ? { ...s, ti, noAudio } : { ...s, ti };
+  };
   const out = songs.map((s) => {
     const hit = exact.get(s.title.trim().toLowerCase(), s.artist.trim().toLowerCase()) as { ti: number } | undefined;
-    if (hit) return { ...s, ti: hit.ti };
+    if (hit) return attach(s, hit.ti);
     if (!index) index = buildMetaIndex(db);
     const rows = index.get(metaKeyOf(s.title, s.artist));
-    if (!rows?.length) return { ...s, ti: undefined };
+    if (!rows?.length) return attach(s, undefined);
     const local = rows.filter((r) => r.local_path);
     const pool = local.length ? local : rows;
     let best = pool[0];
@@ -216,7 +228,7 @@ function annotateLocalTis(db: Db, songs: CatalogSong[]): CatalogSong[] {  if (!s
       }
     }
     const ok = !s.duration || !best.duration || bestD <= 10;
-    return { ...s, ti: ok ? best.ti : undefined };
+    return attach(s, ok ? best.ti : undefined);
   });
   return out;
 }
@@ -392,9 +404,9 @@ async function qqArtistInfo(db: Db, name: string): Promise<ArtistInfo | null> {
   let songs: CatalogSong[] = [];
   try {
     const hits = await searchQQ(singer.name, 30);
-    const wantArtist = normArtist(primaryArtist(name));
+    const wantArtist = normArtist(stripTrailingTranslationParen(primaryArtist(name)));
     const matched = hits.filter((h) => {
-      const a = normArtist(primaryArtist(h.artist));
+      const a = normArtist(stripTrailingTranslationParen(primaryArtist(h.artist)));
       return a && (a.includes(wantArtist) || wantArtist.includes(a));
     });
     const pool = matched.length ? matched : hits;
@@ -410,11 +422,125 @@ async function qqArtistInfo(db: Db, name: string): Promise<ArtistInfo | null> {
     intro: '',
     fans: 0,
     source: 'qq',
+    artistId: singer.mid,
     songCount: 0,
     albumCount,
     songs: annotateLocalTis(db, dedupeCatalogSongs(songs)),
     albums,
   };
+}
+
+/** 精确识别歌手查询：搜索词与平台歌手名（或去括号别名）匹配才返回，避免搜歌名时误触发歌手目录 */
+export async function findOnlineArtist(q: string): Promise<OnlineArtistMatch | null> {
+  const kw = q.trim();
+  if (!kw || kw.length > 60) return null;
+  const wantNorm = normForMatch(kw);
+  const wantBase = normArtist(stripTrailingTranslationParen(primaryArtist(kw)));
+  if (!wantNorm && !wantBase) return null;
+  try {
+    const ck = neteaseCookie();
+    const j = await fetchJson(
+      `https://music.163.com/api/search/get/web?csrf_token=&s=${encodeURIComponent(kw)}&type=100&offset=0&limit=5&sub=false`,
+      'https://music.163.com/',
+      6000,
+      ck ? { cookie: ck } : undefined
+    );
+    const list: any[] = Array.isArray(j?.result?.artists) ? j.result.artists : [];
+    const hit = list.find((a) => {
+      const name = String(a?.name || '').trim();
+      if (!name) return false;
+      const n = normForMatch(name);
+      const base = normArtist(stripTrailingTranslationParen(primaryArtist(name)));
+      const aliasHit = Array.isArray(a?.alias)
+        ? a.alias.some((al: unknown) => {
+            const s = String(al || '').trim();
+            return s && (normForMatch(s) === wantNorm || (wantBase && normArtist(s) === wantBase));
+          })
+        : false;
+      return n === wantNorm || (wantBase && base === wantBase) || aliasHit;
+    });
+    if (!hit?.id) return null;
+    return {
+      id: String(hit.id),
+      name: String(hit.name || kw),
+      pic: String(hit.picUrl || hit.img1v1Url || ''),
+      songCount: Number(hit.musicSize || 0),
+      albumCount: Number(hit.albumSize || 0),
+      source: 'netease',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 分页拉取歌手全部单曲（网易云 /api/v1/artist/songs，免登录每页最多 100 首；QQ 搜索兜底） */
+export async function artistSongs(
+  db: Db,
+  opts: { name?: string; id?: string; offset?: number; limit?: number }
+): Promise<{ songs: CatalogSong[]; total: number; more: boolean; artistId: string; source: string }> {
+  const limit = Math.min(Math.max(Math.floor(Number(opts.limit) || 50), 1), 100);
+  const offset = Math.max(0, Math.floor(Number(opts.offset) || 0));
+  let artistId = String(opts.id || '').trim();
+  const name = String(opts.name || '').trim();
+
+  if (!artistId && name) {
+    const info = cacheGet<ArtistInfo>(db, `pi:artist2:${name}`);
+    if (info?.artistId && /^\d+$/.test(info.artistId)) artistId = info.artistId;
+    if (!artistId) {
+      const m = await findOnlineArtist(name);
+      if (m?.id) artistId = m.id;
+    }
+  }
+
+  if (artistId && /^\d+$/.test(artistId)) {
+    try {
+      const ck = neteaseCookie();
+      const j = await fetchJson(
+        `https://music.163.com/api/v1/artist/songs?id=${encodeURIComponent(artistId)}&order=hot&limit=${limit}&offset=${offset}`,
+        'https://music.163.com/',
+        10_000,
+        ck ? { cookie: ck } : undefined
+      );
+      if (j && j.code === 200 && Array.isArray(j.songs)) {
+        const mapped = (j.songs as any[]).map(neteaseSong).filter(Boolean) as CatalogSong[];
+        const songs = annotateLocalTis(db, dedupeCatalogSongs(mapped));
+        return {
+          songs,
+          total: Number(j.total || 0),
+          more: Boolean(j.more),
+          artistId,
+          source: 'netease',
+        };
+      }
+    } catch {
+      /* 落到 QQ 兜底 */
+    }
+  }
+
+  if (name && allowUpstream('qq').ok) {
+    try {
+      const page = Math.floor(offset / Math.min(limit, 50)) + 1;
+      const perPage = Math.min(limit, 50);
+      const hits = await searchQQ(name, perPage, page);
+      const wantArtist = normArtist(stripTrailingTranslationParen(primaryArtist(name)));
+      const matched = hits.filter((h) => {
+        const a = normArtist(stripTrailingTranslationParen(primaryArtist(h.artist)));
+        return a && wantArtist && (a.includes(wantArtist) || wantArtist.includes(a));
+      });
+      const pool = matched.length ? matched : hits;
+      return {
+        songs: annotateLocalTis(db, dedupeCatalogSongs(pool.map((h) => ({ ...h, source: 'qq' as const })))),
+        total: 0,
+        more: hits.length >= perPage,
+        artistId: artistId || '',
+        source: 'qq',
+      };
+    } catch {
+      /* 空 */
+    }
+  }
+
+  return { songs: [], total: 0, more: false, artistId: artistId || '', source: 'none' };
 }
 
 export async function artistInfo(db: Db, name: string): Promise<ArtistInfo> {
@@ -459,6 +585,7 @@ export async function artistInfo(db: Db, name: string): Promise<ArtistInfo> {
       if (base && base !== name) artist = await searchArtist(base);
     }
     if (artist?.id) {
+      out.artistId = String(artist.id);
       out.pic = String(artist.picUrl || artist.img1v1Url || '');
       out.source = 'netease';
       /** 艺人详情（hotSongs / musicSize）—— 405 风控时拿不到就等一下重试一次，别把空目录写进缓存 */
@@ -576,7 +703,7 @@ export async function albumInfo(db: Db, name: string, artist: string, id = ''): 
     songs: [],
   };
   const want = normForMatch(name);
-  const wantArtist = normArtist(primaryArtist(artist));
+  const wantArtist = normArtist(stripTrailingTranslationParen(primaryArtist(artist)));
 
   /* 直接按平台专辑 id 取（从歌手页的专辑网格点进来时用） */
   if (id && /^\d+$/.test(id)) {
@@ -612,7 +739,7 @@ export async function albumInfo(db: Db, name: string, artist: string, id = ''): 
       const album = list?.find((a) => {
         const n = normForMatch(String(a?.name || ''));
         if (!n || !want || !(n === want || n.includes(want) || want.includes(n))) return false;
-        const an = normArtist(primaryArtist(String(a?.artist?.name || '')));
+        const an = normArtist(stripTrailingTranslationParen(primaryArtist(String(a?.artist?.name || ''))));
         return !wantArtist || !an || an === wantArtist || an.includes(wantArtist) || wantArtist.includes(an);
       });
       if (!album) continue;

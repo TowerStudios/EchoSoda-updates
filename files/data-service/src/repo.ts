@@ -44,6 +44,8 @@ export interface TrackDTO {
   lang: TrackLanguage;
   /** auto = 规则判定；lyric = 歌词文本证据；platform = 平台（QQ）语种；user = 用户手改 */
   langSrc: LangSource;
+  /** 已确认无可用音源的失败原因（仅无本地文件且 audio_cache 在当前规则版本失败时存在） */
+  noAudio?: string;
 }
 
 const BILI_COVER = /hdslb\.com|biliimg\.com/i;
@@ -61,6 +63,8 @@ export interface PlaylistDTO {
   collected: string;
   list: number[];
   cv: string;
+  /** true = 用户设置过自定义封面 */
+  customCover?: boolean;
   c: RgbPair;
 }
 
@@ -136,6 +140,8 @@ export interface BootstrapDTO {
   historyDays: HistoryDayDTO[];
   daily: DailyDTO;
   liked: number[];
+  /** 「我喜欢的音乐」自定义封面图路径（空串 = 使用默认/首曲封面） */
+  likedCover?: string;
   /** 五维标签统计（语种 · 风格 · 场景 · 情感 · 主题）：统计页与画像读这一份，与 /api/tag/stats 同源 */
   tagDims: TagStatsDTO;
 }
@@ -181,7 +187,38 @@ const FALLBACK: RgbPair = ['#3a4a44', '#182320'];
 
 /* ------------------------------ 读模型 ------------------------------ */
 
-function rowToTrackDto(r: Record<string, any>, locked: boolean): TrackDTO {
+/**
+ * 批量读取已确认无可用音源的曲目及其原因：
+ *   - 仅当 tracks.local_path 为空
+ *   - 且 audio_cache 存在 current RESOLVER_VERSION 下 failed_reason 非空、stream_url 为空
+ *   - 且没有 current RESOLVER_VERSION 下的本地 5GB audio_blobs 缓存
+ */
+export function readFailedAudioMap(db: Db): Map<number, string> {
+  const out = new Map<number, string>();
+  try {
+    const rows = db
+      .prepare(
+        `SELECT ac.ti AS ti, ac.failed_reason AS reason
+           FROM audio_cache ac
+           JOIN tracks t ON t.ti = ac.ti
+           LEFT JOIN audio_blobs ab ON ab.ti = ac.ti
+          WHERE ac.failed_reason IS NOT NULL AND ac.failed_reason <> ''
+            AND (ac.stream_url IS NULL OR ac.stream_url = '')
+            AND ac.resolver_version >= ?
+            AND (t.local_path IS NULL OR t.local_path = '')
+            AND (ab.ti IS NULL OR ab.resolver_version < ?)`
+      )
+      .all(RESOLVER_VERSION, RESOLVER_VERSION) as Array<{ ti: number; reason: string }>;
+    for (const r of rows) {
+      if (r.reason) out.set(Number(r.ti), String(r.reason));
+    }
+  } catch {
+    /* 老库缺表时安全降级 */
+  }
+  return out;
+}
+
+function rowToTrackDto(r: Record<string, any>, locked: boolean, noAudio?: string): TrackDTO {
   const cover = ((r.cover as string) || '').trim();
   const ti = r.ti as number;
   // 空封面 / 「锁定曲目 + B 站 16:9 图」→ 交给 /api/cover/:ti 走 4 级链（在线 1:1 → ID3 → B站 → 占位）
@@ -209,6 +246,7 @@ function rowToTrackDto(r: Record<string, any>, locked: boolean): TrackDTO {
     inst: Boolean(r.is_instrumental),
     lang,
     langSrc: languageSrcOf(r.language_src),
+    ...(noAudio && !r.local_path ? { noAudio } : {}),
   };
 }
 
@@ -223,7 +261,24 @@ export function readTrack(db: Db, ti: number): TrackDTO | null {
     .get(ti) as Record<string, any> | undefined;
   if (!r) return null;
   const locked = Boolean(db.prepare(`SELECT 1 FROM source_lock WHERE ti = ? AND locked = 1`).get(ti));
-  return rowToTrackDto(r, locked);
+  let noAudio: string | undefined;
+  if (!r.local_path) {
+    const ac = db
+      .prepare(
+        `SELECT failed_reason FROM audio_cache
+          WHERE ti = ? AND failed_reason IS NOT NULL AND failed_reason <> ''
+            AND (stream_url IS NULL OR stream_url = '')
+            AND resolver_version >= ?`
+      )
+      .get(ti, RESOLVER_VERSION) as { failed_reason?: string } | undefined;
+    if (ac?.failed_reason) {
+      const hasBlob = Boolean(
+        db.prepare(`SELECT 1 FROM audio_blobs WHERE ti = ? AND resolver_version >= ?`).get(ti, RESOLVER_VERSION)
+      );
+      if (!hasBlob) noAudio = ac.failed_reason;
+    }
+  }
+  return rowToTrackDto(r, locked, noAudio);
 }
 
 export function readTracks(db: Db): TrackDTO[] {
@@ -238,7 +293,8 @@ export function readTracks(db: Db): TrackDTO[] {
   const lockedTis = new Set<number>(
     (db.prepare(`SELECT ti FROM source_lock WHERE locked = 1`).all() as Array<{ ti: number }>).map((r) => r.ti)
   );
-  return rows.map((r) => rowToTrackDto(r, lockedTis.has(r.ti as number)));
+  const failedMap = readFailedAudioMap(db);
+  return rows.map((r) => rowToTrackDto(r, lockedTis.has(r.ti as number), failedMap.get(r.ti as number)));
 }
 
 export function readPlaylists(db: Db, byTi?: Map<number, TrackDTO>): PlaylistDTO[] {
@@ -246,7 +302,7 @@ export function readPlaylists(db: Db, byTi?: Map<number, TrackDTO>): PlaylistDTO
     // 「最近播放」歌单已废弃（用户口径：不需要这张歌单，历史播放页仍在）——
     // 读模型里直接滤掉，老库里残留的行也不会再出现在侧栏
     .prepare(
-      `SELECT id, title, source, description, tags_json, plays, owner FROM playlists
+      `SELECT id, title, source, description, tags_json, plays, owner, cover FROM playlists
         WHERE source <> 'history' ORDER BY sort_index, id`
     )
     .all() as Array<Record<string, any>>;
@@ -266,6 +322,7 @@ export function readPlaylists(db: Db, byTi?: Map<number, TrackDTO>): PlaylistDTO
   return rows.map((r, idx) => {
     const list = lists.get(r.id as number) || [];
     const first = list.length ? (byTi ? byTi.get(list[0]) : readTrack(db, list[0]) ?? undefined) : undefined;
+    const custom = String(r.cover || '').trim();
     return {
       idx,
       id: r.id as number,
@@ -278,7 +335,8 @@ export function readPlaylists(db: Db, byTi?: Map<number, TrackDTO>): PlaylistDTO
       // 原型用 trackCount 显示；这里按真实行数，重复曲目也算
       collected: `${list.length} 首`,
       list,
-      cv: first ? first.cv : '',
+      cv: custom || (first ? first.cv : ''),
+      ...(custom ? { customCover: true } : {}),
       c: first ? first.c : FALLBACK,
     };
   });
@@ -287,7 +345,7 @@ export function readPlaylists(db: Db, byTi?: Map<number, TrackDTO>): PlaylistDTO
 /** 精确读单张歌单（O(1) 查询，不扫整库） */
 export function readPlaylist(db: Db, id: number): PlaylistDTO | null {
   const r = db
-    .prepare(`SELECT id, title, source, description, tags_json, plays, owner FROM playlists WHERE id = ? AND source <> 'history'`)
+    .prepare(`SELECT id, title, source, description, tags_json, plays, owner, cover FROM playlists WHERE id = ? AND source <> 'history'`)
     .get(id) as Record<string, any> | undefined;
   if (!r) return null;
   const list = (
@@ -305,6 +363,7 @@ export function readPlaylist(db: Db, id: number): PlaylistDTO | null {
         .get(id, id, id) as { c: number }
     )?.c || 0
   );
+  const custom = String(r.cover || '').trim();
   return {
     idx,
     id: r.id as number,
@@ -316,7 +375,8 @@ export function readPlaylist(db: Db, id: number): PlaylistDTO | null {
     owner: (r.owner as string) || 'Mark',
     collected: `${list.length} 首`,
     list,
-    cv: first ? first.cv : '',
+    cv: custom || (first ? first.cv : ''),
+    ...(custom ? { customCover: true } : {}),
     c: first ? first.c : FALLBACK,
   };
 }
@@ -543,6 +603,7 @@ export function bootstrap(db: Db): BootstrapDTO {
   const history = readHistory(db, byTi);
   const days = historyDays(history);
   const daily = readDaily(db);
+  const likedCover = ((scalar<string>(db, `SELECT value FROM meta WHERE key = 'liked_cover'`) || '') as string).trim();
   return {
     generatedAt: (scalar<string>(db, `SELECT value FROM meta WHERE key = 'importedAt'`) || '') as string,
     source: 'echosoda-data-service',
@@ -565,6 +626,7 @@ export function bootstrap(db: Db): BootstrapDTO {
     historyDays: days,
     daily,
     liked: readLiked(db),
+    ...(likedCover ? { likedCover } : {}),
     tagDims: tagStats(db),
   };
 }
@@ -934,6 +996,25 @@ export function updatePlaylist(
     patch.tags ? JSON.stringify(patch.tags) : cur.tags_json,
     id
   );
+}
+
+export function setPlaylistCover(db: Db, id: number, cover: string): void {
+  const info = db
+    .prepare(`UPDATE playlists SET cover = ?, updated_at = datetime('now','localtime') WHERE id = ?`)
+    .run(cover, id);
+  if (!info.changes) throw new Error('playlist not found');
+}
+
+export function readLikedCover(db: Db): string {
+  return ((scalar<string>(db, `SELECT value FROM meta WHERE key = 'liked_cover'`) || '') as string).trim();
+}
+
+export function setLikedCover(db: Db, cover: string): void {
+  if (!cover) {
+    db.prepare(`DELETE FROM meta WHERE key = 'liked_cover'`).run();
+    return;
+  }
+  db.prepare(`INSERT INTO meta (key, value) VALUES ('liked_cover', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(cover);
 }
 
 export function deletePlaylist(db: Db, id: number): void {

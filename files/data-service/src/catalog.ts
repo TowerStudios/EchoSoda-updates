@@ -19,7 +19,7 @@
 import type { Db } from './db.ts';
 import { tx } from './db.ts';
 import { artistKeyOf } from './clean.ts';
-import { artistList, cleanTitle, normArtist, normForMatch, primaryArtist } from './match.ts';
+import { artistList, cleanTitle, normArtist, normForMatch, primaryArtist, stripTrailingTranslationParen } from './match.ts';
 
 export interface CatalogSyncResult {
   rebuilt: boolean;
@@ -51,7 +51,7 @@ function songKeys(title: string, cleanT: string, artist: string, cleanA: string)
   const a = cleanA || artist;
   return {
     titleKey: normForMatch(t),
-    artistKey: normArtist(primaryArtist(a)) || String(a || '').trim().toLowerCase(),
+    artistKey: normArtist(stripTrailingTranslationParen(primaryArtist(a))) || String(a || '').trim().toLowerCase(),
   };
 }
 

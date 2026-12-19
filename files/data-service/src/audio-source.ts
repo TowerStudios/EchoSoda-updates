@@ -186,7 +186,7 @@ export async function resolveQQByMid(signal: AbortSignal, songmid: string): Prom
 }
 
 export async function sourceQQ(signal: AbortSignal, t: TrackInput): Promise<ResolvedSource | null> {
-  const q = `${cleanTitle(t.t)} ${primaryArtist(t.a)}`.trim() || cleanTitle(t.t);
+  const q = `${cleanTitle(t.t)} ${querySafeArtist(primaryArtist(t.a))}`.trim() || cleanTitle(t.t);
   const path = `/soso/fcgi-bin/client_search_cp?w=${encodeURIComponent(q)}&n=10&format=json&p=1&t=0`;
   /**
    * 优先走可用的 shc.y.qq.com（c.y.qq.com 经常 HTTP 500），失败再回退。
@@ -206,27 +206,28 @@ export async function sourceQQ(signal: AbortSignal, t: TrackInput): Promise<Reso
   if (!Array.isArray(list)) return null;
   // 把 QQ 副标题（伴奏 / Live / Japanese Ver. 印记）一并送进 scoreCandidate
   const ranked = list
-    .map((s: any) => ({
-      s,
-      score:
-        (scoreCandidate(
-          t.t,
-          t.a,
-          t.dur,
-          {
-            title: String(s?.songname || ''),
-            artist: names(s.singer),
-            duration: Number(s?.interval || 0),
-            extra: String(s?.subtitle || ''),
-          },
-          { instrumental: t.inst === true, tightDur: true }
-        ) ?? 0) +
+    .map((s: any) => {
+      const base = scoreCandidate(
+        t.t,
+        t.a,
+        t.dur,
+        {
+          title: String(s?.songname || ''),
+          artist: names(s.singer),
+          duration: Number(s?.interval || 0),
+          extra: String(s?.subtitle || ''),
+        },
+        { instrumental: t.inst === true, tightDur: true }
+      );
+      return {
+        s,
         /**
          * 同名同分时「有专辑」的那条更像母带：QQ / 网易云把节目现场、单曲 cut 挂在
          * 空专辑下（实测「4 Walls (2016尖叫爱奇艺之夜)」专辑为空，时长 204s 与原唱同分）。
          */
-        (String(s?.albumname || '').trim() ? 1 : 0),
-    }))
+        score: base !== null && base >= 5 ? base + (String(s?.albumname || '').trim() ? 1 : 0) : 0,
+      };
+    })
     .filter((x: { score: number }) => x.score >= 5)
     .sort((a: { score: number }, b: { score: number }) => b.score - a.score);
   // 筛选前 3 首免费完整曲，一次批量 CgiGetVkey 取回全部 purl（3 倍提速）

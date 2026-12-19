@@ -167,15 +167,16 @@ async function main(): Promise<void> {
   // 1) 先建库并导入 seed
   const { openDb } = await import('./db.ts');
   const { importSeed } = await import('./importer.ts');
+  const { RESOLVER_VERSION: RV_SEED } = await import('./repo.ts');
   const seedDb = openDb(TMP_DB);
   importSeed(seedDb);
   // 预置一条「有效」的音源缓存（ti=0），让 /api/stream 的缓存命中路径可以离线断言
   seedDb
     .prepare(
-      `INSERT INTO audio_cache (ti, bvid, cid, stream_url, quality, expires_at, failed_reason, source, updated_at)
-       VALUES (0, 'BV1xx411c7mD', 1, 'https://upos-sz-mirror.bilivideo.com/self-test.m4s', '128K', ?, NULL, 'bili', datetime('now','localtime'))`
+      `INSERT INTO audio_cache (ti, bvid, cid, stream_url, quality, expires_at, failed_reason, source, resolver_version, updated_at)
+       VALUES (0, 'BV1xx411c7mD', 1, 'https://upos-sz-mirror.bilivideo.com/self-test.m4s', '128K', ?, NULL, 'bili', ?, datetime('now','localtime'))`
     )
-    .run(new Date(Date.now() + 3_600_000).toISOString());
+    .run(new Date(Date.now() + 3_600_000).toISOString(), RV_SEED);
   seedDb.close();
 
   // 预置一条 5GB 缓存池索引（文件放临时缓存目录），让「缓存直出 + Range」可离线断言
@@ -183,7 +184,6 @@ async function main(): Promise<void> {
   mkdirSync(TMP_AUDIO_CACHE, { recursive: true });
   writeFileSync(join(TMP_AUDIO_CACHE, '1-selftest.wav'), wavBytes);
   // 音频体也带规则版本（v3）：种子必须写成当前版本，否则会被「脏缓存作废」逻辑判掉
-  const { RESOLVER_VERSION: RV_SEED } = await import('./repo.ts');
   const seedDb2 = openDb(TMP_DB);
   seedDb2
     .prepare(
@@ -2352,6 +2352,97 @@ async function main(): Promise<void> {
   // 重置后服务还能正常读写（幂等：再来一次也不炸）
   const rePl = await api('/api/playlists', { method: 'POST', body: JSON.stringify({ title: '重置后新建' }) });
   check('出厂重置后：仍可正常新建歌单', rePl.status === 200 && typeof rePl.body.id === 'number', `status=${rePl.status}`);
+
+  /* ---- 自定义歌单封面 + 我喜欢的音乐封面 + 暂无音源标记（2026-12-18 反馈） ---- */
+  const TINY_PNG_B64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aU7EAAAAASUVORK5CYII=';
+  const TINY_PNG_DATAURL = `data:image/png;base64,${TINY_PNG_B64}`;
+  const badCover = await api(`/api/playlists/${rePl.body.id}/cover`, {
+    method: 'POST',
+    body: JSON.stringify({ dataUrl: 'data:text/plain;base64,aGVsbG8=' }),
+  });
+  check('自定义封面校验：非图片格式被拒绝（400）', badCover.status === 400, `status=${badCover.status}`);
+
+  const setPlCover = await api(`/api/playlists/${rePl.body.id}/cover`, {
+    method: 'POST',
+    body: JSON.stringify({ dataUrl: TINY_PNG_DATAURL }),
+  });
+  const coverUrlPath = String(setPlCover.body.cover || '');
+  const getCoverRes = coverUrlPath ? await fetch(base + coverUrlPath) : null;
+  const getCoverBytes = getCoverRes ? Buffer.from(await getCoverRes.arrayBuffer()) : Buffer.alloc(0);
+  const plWithCover = await api(`/api/playlists/${rePl.body.id}`);
+  check(
+    '自定义歌单封面上传与读取：POST /cover → GET /api/playlist-cover/:file 返回 PNG 且 customCover=true',
+    setPlCover.status === 200 &&
+      coverUrlPath.startsWith('/api/playlist-cover/') &&
+      getCoverRes?.status === 200 &&
+      String(getCoverRes?.headers.get('content-type') || '').includes('image/png') &&
+      getCoverBytes.equals(Buffer.from(TINY_PNG_B64, 'base64')) &&
+      plWithCover.body.customCover === true &&
+      plWithCover.body.cv === coverUrlPath,
+    coverUrlPath
+  );
+  const delPlCover = await api(`/api/playlists/${rePl.body.id}/cover`, { method: 'DELETE' });
+  check(
+    '自定义歌单封面恢复默认：DELETE /cover 后 customCover 清空且静态图返回 404',
+    delPlCover.status === 200 &&
+      !delPlCover.body.playlist?.customCover &&
+      (await fetch(base + coverUrlPath)).status === 404,
+    `customCover=${delPlCover.body.playlist?.customCover}`
+  );
+
+  const setLikedCov = await api('/api/liked/cover', {
+    method: 'POST',
+    body: JSON.stringify({ dataUrl: TINY_PNG_DATAURL }),
+  });
+  const bootLikedCov = await api('/api/bootstrap');
+  const delLikedCov = await api('/api/liked/cover', { method: 'DELETE' });
+  const bootLikedCleared = await api('/api/bootstrap');
+  check(
+    '我喜欢的音乐封面：上传后进入 bootstrap.likedCover，删除后清空',
+    setLikedCov.status === 200 &&
+      Boolean(setLikedCov.body.likedCover) &&
+      bootLikedCov.body.likedCover === setLikedCov.body.likedCover &&
+      delLikedCov.status === 200 &&
+      !bootLikedCleared.body.likedCover,
+    String(setLikedCov.body.likedCover || '')
+  );
+
+  // 「暂无音源」状态暴露 + 本地文件覆盖优先级
+  const repoMod = await import('./repo.ts');
+  preDb
+    .prepare(
+      `INSERT INTO tracks (ti, id, title, artist, album, duration, cover, hue, tags_json, hist_only)
+       VALUES (500, 'noaudio-probe', '无源测试曲', '测试艺人', '', 180, '', 10, '[]', 0)`
+    )
+    .run();
+  preDb
+    .prepare(
+      `INSERT INTO audio_cache (ti, stream_url, failed_reason, source, resolver_version, updated_at)
+       VALUES (500, NULL, '未命中可用音源', 'bilibili', ?, datetime('now','localtime'))`
+    )
+    .run(repoMod.RESOLVER_VERSION);
+  const trFailed = await api('/api/tracks/500');
+  preDb.prepare(`UPDATE tracks SET local_path = 'C:/fake/local-song.mp3' WHERE ti = 500`).run();
+  const trLocal = await api('/api/tracks/500');
+  check(
+    '暂无音源状态（GET /api/tracks/:ti）：audio_cache 失败返回 noAudio，有 local_path 时不标无音源',
+    trFailed.status === 200 &&
+      trFailed.body.noAudio === '未命中可用音源' &&
+      trLocal.status === 200 &&
+      !trLocal.body.noAudio,
+    JSON.stringify({ failed: trFailed.body.noAudio, local: trLocal.body.noAudio })
+  );
+
+  // 搜索与歌手单曲参数校验
+  const emptyWebQ = await api('/api/search/web?q=');
+  const emptyArtistQ = await api('/api/artist/songs');
+  check(
+    '分页搜歌与歌手曲目接口：缺必填参数返回 400',
+    emptyWebQ.status === 400 && emptyArtistQ.status === 400,
+    `web=${emptyWebQ.status} artist=${emptyArtistQ.status}`
+  );
+
   const reReset = await api('/api/user-data/reset', { method: 'POST' });
   check('出厂重置幂等：重复执行不报错', reReset.status === 200 && reReset.body.ok === true, `status=${reReset.status}`);
   // 备份保留最近 3 份：再点两次，目录数不应超过 3

@@ -38,6 +38,19 @@ export interface OnlineHit {
   albumMid?: string;
   /** 规格书 v2：这版是纯伴奏（按平台印记判定） */
   inst?: boolean;
+  /** 平台无版权 / 下架（如网易云 privilege.st < 0；注意 VIP 歌曲 st=0 不标此项） */
+  noCopyright?: boolean;
+  /** 本机已确认无可用音源（audio_cache failed_reason） */
+  noAudio?: string;
+}
+
+export interface OnlineArtistMatch {
+  id: string;
+  name: string;
+  pic: string;
+  songCount: number;
+  albumCount: number;
+  source: 'netease' | 'qq';
 }
 
 export interface OnlineSearchResult {
@@ -45,6 +58,10 @@ export interface OnlineSearchResult {
   netease: OnlineHit[];
   qq: OnlineHit[];
   errors: Array<{ source: string; error: string }>;
+  hasMore?: boolean;
+  total?: number;
+  artist?: OnlineArtistMatch | null;
+  artistId?: string;
 }
 
 async function fetchJson(
@@ -76,7 +93,11 @@ function names(list: unknown): string {
     .join(' / ');
 }
 
-export async function searchNetease(q: string, limit: number): Promise<OnlineHit[]> {
+export async function searchNeteasePaged(
+  q: string,
+  limit: number,
+  offset = 0
+): Promise<{ hits: OnlineHit[]; total: number; hasMore: boolean }> {
   const gate = allowUpstream('netease');
   if (!gate.ok) throw new Error(`网易云搜索熔断冷却中（剩余 ${Math.ceil(gate.waitMs / 1000)}s）：${gate.reason}`);
   const ck = neteaseCookie();
@@ -84,6 +105,7 @@ export async function searchNetease(q: string, limit: number): Promise<OnlineHit
     referer: 'https://music.163.com/',
     ...(ck ? { cookie: ck } : {}),
   };
+  const safeOffset = Math.max(0, Math.floor(offset));
 
   let j: any = null;
   let lastErr: unknown = null;
@@ -96,7 +118,7 @@ export async function searchNetease(q: string, limit: number): Promise<OnlineHit
       { ...baseHeaders, 'content-type': 'application/x-www-form-urlencoded' },
       {
         method: 'POST',
-        body: new URLSearchParams({ s: q, type: '1', offset: '0', limit: String(limit) }).toString(),
+        body: new URLSearchParams({ s: q, type: '1', offset: String(safeOffset), limit: String(limit) }).toString(),
       }
     );
     if (res && typeof res.code === 'number' && res.code !== 200 && !res.result) {
@@ -112,7 +134,7 @@ export async function searchNetease(q: string, limit: number): Promise<OnlineHit
 
   // 2) 回退：GET /api/search/get/web
   if (!j) {
-    const url = `https://music.163.com/api/search/get/web?csrf_token=&s=${encodeURIComponent(q)}&type=1&offset=0&limit=${limit}&sub=false`;
+    const url = `https://music.163.com/api/search/get/web?csrf_token=&s=${encodeURIComponent(q)}&type=1&offset=${safeOffset}&limit=${limit}&sub=false`;
     try {
       const res = await fetchJson(url, 8000, baseHeaders);
       if (res && typeof res.code === 'number' && res.code !== 200 && !res.result) {
@@ -130,8 +152,8 @@ export async function searchNetease(q: string, limit: number): Promise<OnlineHit
   }
 
   const songs = j?.result?.songs;
-  if (!Array.isArray(songs)) return [];
-  return songs
+  if (!Array.isArray(songs)) return { hits: [], total: 0, hasMore: false };
+  const hits: OnlineHit[] = songs
     .filter(Boolean)
     .map((s: any) => {
       const artists = s.artists ?? s.ar;
@@ -139,6 +161,7 @@ export async function searchNetease(q: string, limit: number): Promise<OnlineHit
       const durMs = Number(s.duration ?? s.dt ?? 0);
       const alia = Array.isArray(s.alia) ? s.alia.map(String) : [];
       const tns = Array.isArray(s.tns) ? s.tns.map(String) : [];
+      const privSt = s?.privilege?.st;
       return {
         source: 'netease' as const,
         id: String(s.id ?? ''),
@@ -153,17 +176,26 @@ export async function searchNetease(q: string, limit: number): Promise<OnlineHit
           title: cleanTitle(s.name),
           alias: [...alia, ...tns],
         }),
+        ...(typeof privSt === 'number' && privSt < 0 ? { noCopyright: true } : {}),
       };
     })
     .filter((h: OnlineHit) => h.id && h.title);
+  const total = Number(j?.result?.songCount || 0);
+  const hasMore = total > 0 ? safeOffset + songs.length < total : hits.length >= limit;
+  return { hits, total, hasMore };
 }
 
-export async function searchQQ(q: string, limit: number): Promise<OnlineHit[]> {
+export async function searchNetease(q: string, limit: number, offset = 0): Promise<OnlineHit[]> {
+  return (await searchNeteasePaged(q, limit, offset)).hits;
+}
+
+export async function searchQQ(q: string, limit: number, page = 1): Promise<OnlineHit[]> {
   const gate = allowUpstream('qq');
   if (!gate.ok) throw new Error(`QQ 搜索熔断冷却中（剩余 ${Math.ceil(gate.waitMs / 1000)}s）：${gate.reason}`);
+  const safePage = Math.max(1, Math.floor(page));
   // shc.y.qq.com 优先（c.y.qq.com 已常态 HTTP 500，放到最后兜底，每次搜索直接省去一次死 RTT）
   const hosts = ['https://shc.y.qq.com', 'https://c.y.qq.com'];
-  const path = `/soso/fcgi-bin/client_search_cp?w=${encodeURIComponent(q)}&n=${limit}&format=json&p=1&t=0`;
+  const path = `/soso/fcgi-bin/client_search_cp?w=${encodeURIComponent(q)}&n=${limit}&format=json&p=${safePage}&t=0`;
   let j: any = null;
   let lastErr: unknown = null;
   for (const host of hosts) {
@@ -187,33 +219,35 @@ export async function searchQQ(q: string, limit: number): Promise<OnlineHit[]> {
   }
 
   if (clientErr) {
-    // 兜底：smartbox_new（在 client_search_cp 限流或挂掉时仍可拿到 songmid）
-    try {
-      const sb = await fetchJson(
-        `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=${encodeURIComponent(q)}&format=json`,
-        8000,
-        { referer: 'https://y.qq.com/' }
-      );
-      const items = sb?.data?.song?.itemlist;
-      if (Array.isArray(items) && items.length) {
-        const hits: OnlineHit[] = items
-          .slice(0, limit)
-          .filter(Boolean)
-          .map((s: any) => ({
-            source: 'qq' as const,
-            id: String(s.mid || s.id || ''),
-            title: cleanTitle(s.name),
-            artist: String(s.singer || '').trim() || '未知艺人',
-            album: '',
-            duration: 0,
-            cover: '',
-            inst: detectInstrumental({ title: cleanTitle(s.name) }),
-          }))
-          .filter((h: OnlineHit) => h.id && h.title);
-        if (hits.length) return hits;
+    // 兜底：smartbox_new（在 client_search_cp 限流或挂掉时仍可拿到 songmid；仅第 1 页兜底，翻页不重复返回第 1 页）
+    if (safePage <= 1) {
+      try {
+        const sb = await fetchJson(
+          `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=${encodeURIComponent(q)}&format=json`,
+          8000,
+          { referer: 'https://y.qq.com/' }
+        );
+        const items = sb?.data?.song?.itemlist;
+        if (Array.isArray(items) && items.length) {
+          const hits: OnlineHit[] = items
+            .slice(0, limit)
+            .filter(Boolean)
+            .map((s: any) => ({
+              source: 'qq' as const,
+              id: String(s.mid || s.id || ''),
+              title: cleanTitle(s.name),
+              artist: String(s.singer || '').trim() || '未知艺人',
+              album: '',
+              duration: 0,
+              cover: '',
+              inst: detectInstrumental({ title: cleanTitle(s.name) }),
+            }))
+            .filter((h: OnlineHit) => h.id && h.title);
+          if (hits.length) return hits;
+        }
+      } catch {
+        /* smartbox 也失败则抛回原始 client_search_cp 错误 */
       }
-    } catch {
-      /* smartbox 也失败则抛回原始 client_search_cp 错误 */
     }
     throw clientErr;
   }
@@ -240,13 +274,19 @@ export async function searchQQ(q: string, limit: number): Promise<OnlineHit[]> {
     .filter((h: OnlineHit) => h.id && h.title);
 }
 
-export async function searchOnline(q: string, limit: number): Promise<OnlineSearchResult> {
-  const out: OnlineSearchResult = { q, netease: [], qq: [], errors: [] };
+export async function searchOnline(q: string, limit: number, offset = 0): Promise<OnlineSearchResult> {
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const qqPage = Math.floor(safeOffset / Math.max(limit, 1)) + 1;
+  const out: OnlineSearchResult = { q, netease: [], qq: [], errors: [], hasMore: false, total: 0 };
+  let neMore = false;
+  let neTotal = 0;
   const settled = await Promise.allSettled([
-    searchNetease(q, limit).then((r) => {
-      out.netease = r;
+    searchNeteasePaged(q, limit, safeOffset).then((r) => {
+      out.netease = r.hits;
+      neMore = r.hasMore;
+      neTotal = r.total;
     }),
-    searchQQ(q, limit).then((r) => {
+    searchQQ(q, limit, qqPage).then((r) => {
       out.qq = r;
     }),
   ]);
@@ -254,6 +294,8 @@ export async function searchOnline(q: string, limit: number): Promise<OnlineSear
   settled.forEach((s, i) => {
     if (s.status === 'rejected') out.errors.push({ source: labels[i], error: s.reason instanceof Error ? s.reason.message : String(s.reason) });
   });
+  out.total = neTotal;
+  out.hasMore = neMore || out.qq.length >= limit;
   return out;
 }
 

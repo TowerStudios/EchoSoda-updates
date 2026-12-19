@@ -372,11 +372,18 @@ function parseDur(s: string | undefined): number {
 
 /** 从 B 站搜索页 SSR HTML 提取 window.__pinia 中的视频条目（纯解析，供兜底与单测共用） */
 export function parseBiliSsrHtml(html: string): SearchCandidate[] {
-  const m = /<script[^>]*>([\s\S]*?window\.__pinia\s*=[\s\S]*?)<\/script>/i.exec(String(html || ''));
-  if (!m) return [];
+  const re = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  let scriptBody = '';
+  for (const m of String(html || '').matchAll(re)) {
+    if (/window\.__pinia\s*=/.test(m[1])) {
+      scriptBody = m[1];
+      break;
+    }
+  }
+  if (!scriptBody) return [];
   try {
     const sandbox: { window: { __pinia?: any } } = { window: {} };
-    vm.runInNewContext(m[1], sandbox, { timeout: 800 });
+    vm.runInNewContext(scriptBody, sandbox, { timeout: 800 });
     const sr = sandbox.window?.__pinia?.searchResponse;
     if (!sr || typeof sr !== 'object') return [];
     const buckets: unknown[] = [
@@ -443,7 +450,7 @@ async function searchSsr(keyword: string, limit: number, signal?: AbortSignal): 
   const first = await attempt(keyword);
   if (first.length > 0) return first;
   if (/[()（）\[\]【】!！]/.test(keyword)) {
-    const cleaned = keyword.replace(/[()（）\[\]【】!！]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const cleaned = keyword.replace(/[()（）\[\]【】]+/g, '').replace(/[!！]+/g, ' ').replace(/\s+/g, ' ').trim();
     if (cleaned && cleaned !== keyword) return attempt(cleaned);
   }
   return [];
